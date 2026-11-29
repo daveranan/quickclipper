@@ -905,3 +905,50 @@ textarea {
   overflow: auto;
   padding: 12px;
 }
+
+.speed-clip {
+  border-color: #b45309;
+  background: #c2410c;
+}
+
+.video-clip.speed-clip img {
+  opacity: 0.75;
+}
+
+.speed-badge {
+  position: absolute;
+  top: 3px;
+  right: 6px;
+  z-index: 5;
+  padding: 0 5px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.62);
+  color: #fed7aa;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  pointer-events: none;
+}
+
+.speed-mark-band {
+  position: absolute;
+  top: 28px;
+  bottom: 0;
+  z-index: 6;
+  border-inline: 1px solid #fb923c;
+  background: rgba(251, 146, 60, 0.22);
+  pointer-events: none;
+}
+
+.speed-target {
+  color: #9ca3af;
+  font-size: 12px;
+}
+
+.speed-mute {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #cbd5e1;
+  font-size: 12px;
+}

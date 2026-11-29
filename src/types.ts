@@ -1,3 +1,5 @@
+import type { SpeedRange } from './viewerMedia'
+
 export type AppSettings = {
   saveFolder: string
   ffmpegPath: string
@@ -83,6 +85,7 @@ export type ExportRequest = {
   autoFit720: boolean
   cuts: CutRange[]
   audioCuts: CutRange[]
+  speedRanges: SpeedRange[]
   settings: AppSettings
 }
 

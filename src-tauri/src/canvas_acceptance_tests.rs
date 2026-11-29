@@ -17,6 +17,7 @@ fn export_request(output_width: u32, output_height: u32, auto_fit720: bool) -> E
         auto_fit720,
         cuts: Vec::new(),
         audio_cuts: Vec::new(),
+        speed_ranges: Vec::new(),
         settings,
     }
 }

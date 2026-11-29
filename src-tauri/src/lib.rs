@@ -246,7 +246,28 @@ pub struct ExportRequest {
     auto_fit720: bool,
     cuts: Vec<CutRange>,
     audio_cuts: Vec<CutRange>,
+    #[serde(default)]
+    speed_ranges: Vec<SpeedRange>,
     settings: AppSettings,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedRange {
+    start: f64,
+    end: f64,
+    speed: f64,
+    #[serde(default)]
+    mute_audio: bool,
+}
+
+/// A kept stretch of source time and the rate it plays at in the export.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SpeedPiece {
+    start: f64,
+    end: f64,
+    speed: f64,
+    mute_audio: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1216,7 +1237,10 @@ fn export_to_path(
         });
     }
 
-    let duration = kept_duration(request.start, request.end, &request.cuts);
+    let duration = output_duration(&speed_pieces(
+        &kept_segments(request.start, request.end, &request.cuts),
+        &request.speed_ranges,
+    ));
     if duration <= 0.01 {
         return Err("Trim range is empty.".to_string());
     }
@@ -1291,10 +1315,7 @@ fn export_audio_only(request: &ExportRequest, output_path: &Path, control: &Expo
         return Err("Source has no audio stream.".to_string());
     }
     let audio_kept = kept_segments(request.audio_start, request.audio_end, &request.audio_cuts);
-    let duration: f64 = audio_kept
-        .iter()
-        .map(|(start, end)| end - start)
-        .sum();
+    let duration = output_duration(&speed_pieces(&audio_kept, &request.speed_ranges));
     if duration <= 0.01 {
         return Err("Audio trim range is empty.".to_string());
     }
@@ -1332,7 +1353,7 @@ fn build_audio_only_export_args(
         "-i".to_string(),
         request.input_path.clone(),
     ];
-    if request.audio_cuts.is_empty() {
+    if request.audio_cuts.is_empty() && request.speed_ranges.is_empty() {
         args.extend([
             "-ss".to_string(),
             seconds(request.audio_start),
@@ -1371,35 +1392,67 @@ fn build_audio_only_export_args(
 }
 
 fn build_audio_only_filter(request: &ExportRequest, audio_kept: &[(f64, f64)]) -> String {
+    let pieces = speed_pieces(audio_kept, &request.speed_ranges);
     let mut parts = Vec::new();
-    for (index, (start, end)) in audio_kept.iter().enumerate() {
-        let output = if audio_kept.len() == 1 {
+    for (index, piece) in pieces.iter().enumerate() {
+        let output = if pieces.len() == 1 {
             "[outa]".to_string()
         } else {
             format!("[a{}]", index)
         };
-        let mut filter = format!(
-            "[0:a]atrim=start={}:end={},asetpts=PTS-STARTPTS",
-            seconds(*start),
-            seconds(*end)
-        );
-        if request.settings.audio_gain_db.abs() > 0.01 {
-            filter.push_str(&format!(
-                ",volume={:.6}",
-                db_to_linear(request.settings.audio_gain_db)
-            ));
-        }
-        filter.push_str(&output);
-        parts.push(filter);
+        parts.push(format!(
+            "{}{}",
+            audio_piece_filter(piece, request.settings.audio_gain_db),
+            output
+        ));
     }
-    if audio_kept.len() > 1 {
-        let inputs = (0..audio_kept.len())
+    if pieces.len() > 1 {
+        let inputs = (0..pieces.len())
             .map(|index| format!("[a{}]", index))
             .collect::<Vec<_>>()
             .join("");
-        parts.push(format!("{}concat=n={}:v=0:a=1[outa]", inputs, audio_kept.len()));
+        parts.push(format!("{}concat=n={}:v=0:a=1[outa]", inputs, pieces.len()));
     }
     parts.join(";")
+}
+
+/// Trims one piece of source audio and retimes it so it lasts as long as its video.
+fn audio_piece_filter(piece: &SpeedPiece, gain_db: f64) -> String {
+    let mut filter = format!(
+        "[0:a]atrim=start={}:end={},asetpts=PTS-STARTPTS",
+        seconds(piece.start),
+        seconds(piece.end)
+    );
+    for factor in atempo_factors(piece.speed) {
+        filter.push_str(&format!(",atempo={:.6}", factor));
+    }
+    if piece.mute_audio && (piece.speed - 1.0).abs() > 1e-6 {
+        filter.push_str(",volume=0");
+    } else if gain_db.abs() > 0.01 {
+        filter.push_str(&format!(",volume={:.6}", db_to_linear(gain_db)));
+    }
+    filter
+}
+
+/// atempo only accepts 0.5..=2 on older ffmpeg builds, so larger changes are chained.
+fn atempo_factors(speed: f64) -> Vec<f64> {
+    let mut factors = Vec::new();
+    if (speed - 1.0).abs() <= 1e-6 {
+        return factors;
+    }
+    let mut remaining = speed;
+    while remaining > 2.0 {
+        factors.push(2.0);
+        remaining /= 2.0;
+    }
+    while remaining < 0.5 {
+        factors.push(0.5);
+        remaining /= 0.5;
+    }
+    if (remaining - 1.0).abs() > 1e-6 {
+        factors.push(remaining);
+    }
+    factors
 }
 
 fn export_size_capped(
@@ -1567,7 +1620,10 @@ fn build_export_args(
         request.input_path.clone(),
     ];
 
-    if request.cuts.is_empty() && (!has_audio_output || audio_edit_matches_video) {
+    if request.cuts.is_empty()
+        && request.speed_ranges.is_empty()
+        && (!has_audio_output || audio_edit_matches_video)
+    {
         args.extend([
             "-ss".to_string(),
             seconds(request.start),
@@ -1652,8 +1708,10 @@ fn can_copy_source_export(
     source_duration: f64,
     source_has_audio: bool,
 ) -> bool {
-    let video_is_full_source =
-        request.start <= 0.001 && request.cuts.is_empty() && (request.end - source_duration).abs() <= 0.05;
+    let video_is_full_source = request.start <= 0.001
+        && request.cuts.is_empty()
+        && request.speed_ranges.is_empty()
+        && (request.end - source_duration).abs() <= 0.05;
     let audio_is_full_source = !source_has_audio
         || (request.settings.include_audio
             && request.audio_start <= 0.001
@@ -3546,14 +3604,22 @@ fn build_cut_filter(
     } else {
         Vec::new()
     };
+    let video_pieces = speed_pieces(&video_kept, &request.speed_ranges);
+    let audio_pieces = speed_pieces(&audio_kept, &request.speed_ranges);
     let filters = build_filters(request, crop, source_width, source_height);
-    let has_audio = !audio_kept.is_empty();
+    let has_audio = !audio_pieces.is_empty();
     let mut parts = Vec::new();
-    for (index, (start, end)) in video_kept.iter().enumerate() {
+    for (index, piece) in video_pieces.iter().enumerate() {
+        let pts = if (piece.speed - 1.0).abs() > 1e-6 {
+            format!("(PTS-STARTPTS)/{:.6}", piece.speed)
+        } else {
+            "PTS-STARTPTS".to_string()
+        };
         let mut video = format!(
-            "[0:v]trim=start={}:end={},setpts=PTS-STARTPTS",
-            seconds(*start),
-            seconds(*end)
+            "[0:v]trim=start={}:end={},setpts={}",
+            seconds(piece.start),
+            seconds(piece.end),
+            pts
         );
         if !filters.is_empty() {
             video.push(',');
@@ -3563,34 +3629,32 @@ fn build_cut_filter(
         parts.push(video);
     }
 
-    let video_inputs = (0..video_kept.len())
+    let video_inputs = (0..video_pieces.len())
         .map(|index| format!("[v{}]", index))
         .collect::<Vec<_>>()
         .join("");
     parts.push(format!(
         "{}concat=n={}:v=1:a=0[outv]",
         video_inputs,
-        video_kept.len()
+        video_pieces.len()
     ));
 
     if has_audio {
-        for (index, (start, end)) in audio_kept.iter().enumerate() {
+        for (index, piece) in audio_pieces.iter().enumerate() {
             parts.push(format!(
-                "[0:a]atrim=start={}:end={},asetpts=PTS-STARTPTS,volume={:.6}[a{}]",
-                seconds(*start),
-                seconds(*end),
-                db_to_linear(request.settings.audio_gain_db),
+                "{}[a{}]",
+                audio_piece_filter(piece, request.settings.audio_gain_db),
                 index
             ));
         }
-        let audio_inputs = (0..audio_kept.len())
+        let audio_inputs = (0..audio_pieces.len())
             .map(|index| format!("[a{}]", index))
             .collect::<Vec<_>>()
             .join("");
         parts.push(format!(
             "{}concat=n={}:v=0:a=1[outa]",
             audio_inputs,
-            audio_kept.len()
+            audio_pieces.len()
         ));
     }
     (parts.join(";"), has_audio)
@@ -3620,6 +3684,40 @@ fn kept_segments(start: f64, end: f64, cuts: &[CutRange]) -> Vec<(f64, f64)> {
         kept.push((cursor, end));
     }
     kept
+}
+
+/// Splits kept source stretches wherever a speed range begins or ends.
+fn speed_pieces(kept: &[(f64, f64)], ranges: &[SpeedRange]) -> Vec<SpeedPiece> {
+    let mut ranges: Vec<&SpeedRange> = ranges
+        .iter()
+        .filter(|range| range.end > range.start && range.speed.is_finite() && range.speed > 0.0)
+        .collect();
+    ranges.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+    let mut pieces = Vec::new();
+    let mut push = |start: f64, end: f64, speed: f64, mute_audio: bool| {
+        if end - start > 0.000_5 {
+            pieces.push(SpeedPiece { start, end, speed, mute_audio });
+        }
+    };
+    for &(start, end) in kept {
+        let mut cursor = start;
+        for range in &ranges {
+            let range_start = range.start.max(start).max(cursor);
+            let range_end = range.end.min(end);
+            if range_end <= range_start {
+                continue;
+            }
+            push(cursor, range_start, 1.0, false);
+            push(range_start, range_end, range.speed.clamp(0.05, 1000.0), range.mute_audio);
+            cursor = range_end;
+        }
+        push(cursor, end, 1.0, false);
+    }
+    pieces
+}
+
+fn output_duration(pieces: &[SpeedPiece]) -> f64 {
+    pieces.iter().map(|piece| (piece.end - piece.start) / piece.speed).sum()
 }
 
 fn kept_duration(start: f64, end: f64, cuts: &[CutRange]) -> f64 {

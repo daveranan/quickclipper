@@ -39,6 +39,7 @@ fn request(source: &Path, output: &Path) -> ExportRequest {
         auto_fit720: false,
         cuts: vec![],
         audio_cuts: vec![],
+        speed_ranges: vec![],
         settings,
     }
 }
@@ -417,4 +418,62 @@ fn exact_frame_and_screenshot_select_active_frame_without_jumping_ahead() {
         "red",
         "preview cache frame 0 jumped ahead to future frame: pixel={first_pixel:?}"
     );
+}
+
+#[test]
+fn speed_pieces_split_kept_ranges_at_speed_boundaries() {
+    let ranges = vec![SpeedRange { start: 1.0, end: 5.0, speed: 4.0, mute_audio: true }];
+    let pieces = speed_pieces(&[(0.0, 2.0), (3.0, 6.0)], &ranges);
+    let summary: Vec<(f64, f64, f64)> = pieces.iter().map(|p| (p.start, p.end, p.speed)).collect();
+    assert_eq!(summary, vec![(0.0, 1.0, 1.0), (1.0, 2.0, 4.0), (3.0, 5.0, 4.0), (5.0, 6.0, 1.0)]);
+    assert!((output_duration(&pieces) - (1.0 + 0.25 + 0.5 + 1.0)).abs() < 1e-9);
+}
+
+#[test]
+fn atempo_chain_multiplies_to_the_requested_speed() {
+    for speed in [0.1, 0.5, 1.0, 1.5, 3.0, 60.0, 250.0] {
+        let factors = atempo_factors(speed);
+        assert!(factors.iter().all(|f| (0.5..=2.0).contains(f)), "{speed}: {factors:?}");
+        let product: f64 = factors.iter().product();
+        assert!((product - speed).abs() < 1e-6, "{speed}: {product}");
+    }
+}
+
+#[test]
+fn speed_ranges_change_exported_duration() {
+    if !ffmpeg_available() {
+        eprintln!("ffmpeg unavailable; skipping speed export");
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let source = fixture(folder.path());
+    let control = ExportControl::default();
+    let cases: Vec<(&str, bool, Vec<CutRange>, Vec<SpeedRange>, f64)> = vec![
+        // Whole clip at 4x would otherwise take the copy path.
+        ("fast", false, vec![], vec![SpeedRange { start: 0.0, end: 2.0, speed: 4.0, mute_audio: false }], 0.5),
+        ("slow", false, vec![], vec![SpeedRange { start: 1.0, end: 2.0, speed: 0.5, mute_audio: true }], 3.0),
+        (
+            "cut",
+            false,
+            vec![CutRange { start: 0.5, end: 1.0 }],
+            vec![SpeedRange { start: 0.0, end: 2.0, speed: 3.0, mute_audio: true }],
+            0.5,
+        ),
+        ("capped", true, vec![], vec![SpeedRange { start: 0.0, end: 1.0, speed: 2.0, mute_audio: false }], 1.5),
+    ];
+    for (name, capped, cuts, speed_ranges, expected) in cases {
+        let output = folder.path().join(format!("{name}.mp4"));
+        let mut request = request(&source, &output);
+        request.settings.size_cap_enabled = capped;
+        request.audio_cuts = cuts.clone();
+        request.cuts = cuts;
+        request.speed_ranges = speed_ranges;
+        export_to_path(&request, "x264-medium", &output.to_string_lossy(), &control).unwrap();
+        let info = probe_video_file(&request.settings, &output, &output).unwrap().unwrap();
+        assert!(
+            (info.duration_seconds - expected).abs() < 0.15,
+            "{name}: expected {expected}s, got {}s",
+            info.duration_seconds
+        );
+    }
 }

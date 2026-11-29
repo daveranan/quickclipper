@@ -14,6 +14,7 @@ import {
   ChevronRight,
   Copy,
   Crop as CropIcon,
+  FastForward,
   Film,
   FolderOpen,
   Gauge,
@@ -63,8 +64,18 @@ import {
 } from '@/viewerGeometry'
 import type { ViewerPoint, ViewerSize, ViewerView } from '@/viewerGeometry'
 import {
+  MAX_SPEED,
+  MIN_SPEED,
   adjacentSourceFrame,
+  applySpeedRange,
+  buildTimelineSegments,
   effectiveVideoFrameRate,
+  keptSourceInRange,
+  segmentsDuration,
+  sourceEndForKeptDuration,
+  sourceToTimelineTime,
+  speedAtSource,
+  timelineToSourceTime,
   isCurrentFrameRequest,
   isVideoSettledForFrame,
   normalizeSourceToSegments,
@@ -76,8 +87,13 @@ import {
   timelineDurationForEdited,
   videoFrameSeekTime,
 } from '@/viewerMedia'
+import type { SpeedRange, TimelineFrameSegment } from '@/viewerMedia'
 import { runExportJob } from '@/exportJob'
 import type { ExportOperation } from '@/exportJob'
+
+// Chromium (WebView2) rejects playbackRate outside this band; faster previews seek instead.
+const MIN_MEDIA_RATE = 0.0625
+const MAX_MEDIA_RATE = 16
 
 const isMac = typeof navigator !== 'undefined' && /Mac/.test(navigator.userAgent)
 
@@ -129,21 +145,21 @@ const encoders = [
 
 type TimelineDragState =
   | { mode: 'seek'; element: HTMLElement }
-  | { mode: 'trim-start' | 'trim-end'; element: HTMLElement; track: TimelineTrack; timelineAnchor: number; sourceAnchor: number; timelineOffsetAnchor: number }
-  | { mode: 'cut-start' | 'cut-end'; element: HTMLElement; cutIndex: number; track: TimelineTrack; timelineAnchor: number; sourceAnchor: number }
+  | { mode: 'trim-start' | 'trim-end'; element: HTMLElement; track: TimelineTrack; timelineAnchor: number; sourceAnchor: number; timelineOffsetAnchor: number; speed: number }
+  | { mode: 'cut-start' | 'cut-end'; element: HTMLElement; cutIndex: number; track: TimelineTrack; timelineAnchor: number; sourceAnchor: number; speed: number }
   | { mode: 'pan'; element: HTMLElement; startX: number; startTimelineStart: number }
   | { mode: 'marquee'; element: HTMLElement; startX: number; startY: number; currentX: number; currentY: number }
 
 type TimelineDragInput =
   | { mode: 'seek' }
-  | { mode: 'trim-start' | 'trim-end'; track: TimelineTrack; sourceAnchor: number }
-  | { mode: 'cut-start' | 'cut-end'; cutIndex: number; track: TimelineTrack; sourceAnchor: number }
+  | { mode: 'trim-start' | 'trim-end'; track: TimelineTrack; sourceAnchor: number; speed: number }
+  | { mode: 'cut-start' | 'cut-end'; cutIndex: number; track: TimelineTrack; sourceAnchor: number; speed: number }
   | { mode: 'pan'; startX: number; startTimelineStart: number }
 
 type TimelineTrack = 'video' | 'audio'
 type ClipSelection = { track: TimelineTrack; index: number }
 type SelectedClip = ClipSelection | null
-type DisplayClip = CutRange & { sourceStart: number; sourceEnd: number }
+type DisplayClip = TimelineFrameSegment
 type MarqueeSelection = { startX: number; startY: number; currentX: number; currentY: number } | null
 type EditSnapshot = {
   trimStart: number
@@ -154,6 +170,7 @@ type EditSnapshot = {
   audioTimelineOffset: number
   cuts: CutRange[]
   audioCuts: CutRange[]
+  speedRanges: SpeedRange[]
   crop: Crop
   outputWidth: number
   outputHeight: number
@@ -206,6 +223,13 @@ function MainApp() {
   const [autoFit720, setAutoFit720] = useState(false)
   const [cuts, setCuts] = useState<CutRange[]>([])
   const [audioCuts, setAudioCuts] = useState<CutRange[]>([])
+  const [speedRanges, setSpeedRanges] = useState<SpeedRange[]>([])
+  const [speedMarkStart, setSpeedMarkStart] = useState<number | null>(null)
+  const [speedMarkEnd, setSpeedMarkEnd] = useState<number | null>(null)
+  const [speedText, setSpeedText] = useState('4')
+  const [speedLengthText, setSpeedLengthText] = useState('')
+  const [speedLastEdited, setSpeedLastEdited] = useState<'speed' | 'length'>('speed')
+  const [speedMuteAudio, setSpeedMuteAudio] = useState(true)
   const [pendingCutStart, setPendingCutStart] = useState<number | null>(null)
   const [recordingRegion, setRecordingRegion] = useState({ x: 0, y: 0, width: 1280, height: 720 })
   const [timelineZoom, setTimelineZoom] = useState(1)
@@ -287,17 +311,16 @@ function MainApp() {
     () => effectiveVideoFrameRate(clip?.frameRate, settings.frameRate),
     [clip?.frameRate, settings.frameRate],
   )
-  const keptSeconds = useMemo(() => {
-    const raw = Math.max(0, trimEnd - trimStart)
-    const removed = cuts.reduce((sum, cut) => sum + Math.max(0, Math.min(cut.end, trimEnd) - Math.max(cut.start, trimStart)), 0)
-    return Math.max(0, raw - removed)
-  }, [cuts, trimEnd, trimStart])
+  // Edited (output) lengths, after cuts and speed changes.
+  const keptSeconds = useMemo(
+    () => segmentsDuration(buildDisplayClips(trimStart, trimEnd, cuts, 0, speedRanges)),
+    [cuts, speedRanges, trimEnd, trimStart],
+  )
 
-  const audioKeptSeconds = useMemo(() => {
-    const raw = Math.max(0, audioTrimEnd - audioTrimStart)
-    const removed = audioCuts.reduce((sum, cut) => sum + Math.max(0, Math.min(cut.end, audioTrimEnd) - Math.max(cut.start, audioTrimStart)), 0)
-    return Math.max(0, raw - removed)
-  }, [audioCuts, audioTrimEnd, audioTrimStart])
+  const audioKeptSeconds = useMemo(
+    () => segmentsDuration(buildDisplayClips(audioTrimStart, audioTrimEnd, audioCuts, 0, speedRanges)),
+    [audioCuts, audioTrimEnd, audioTrimStart, speedRanges],
+  )
 
   const timelineDuration = useMemo(
     () => (clip
@@ -333,35 +356,74 @@ function MainApp() {
     isStepRepeatingRef.current = false
     const media = playbackRef.current
     const startTime = currentTimeRef.current
-    const playableSegments = buildDisplayClips(trimStart, trimEnd, cuts)
+    const playableSegments = buildDisplayClips(trimStart, trimEnd, cuts, 0, speedRanges)
     const lastPlayableEnd = playableSegments[playableSegments.length - 1]?.sourceEnd ?? trimEnd
-    if (media) {
-      media.muted = audioMutedForSourceRef.current(startTime)
-      media.volume = 1
-      if (Math.abs(media.currentTime - startTime) > 0.15) {
-        media.currentTime = startTime
-      }
-      media.play().catch((error) => {
+    const startPlayback = () => {
+      media?.play().catch((error) => {
         if (!isInterruptedPlaybackError(error)) {
           setStatus(shortError(error))
         }
       })
     }
+    // Above MAX_MEDIA_RATE the video stays paused and the loop seeks it forward instead.
+    let manualDrive = false
+    if (media) {
+      const startSpeed = speedAtSource(startTime, playableSegments)
+      media.muted = audioMutedForSourceRef.current(startTime)
+      media.volume = 1
+      if (Math.abs(media.currentTime - startTime) > 0.15) {
+        media.currentTime = startTime
+      }
+      if (startSpeed > MAX_MEDIA_RATE) {
+        manualDrive = true
+        media.muted = true
+      } else {
+        media.playbackRate = Math.max(MIN_MEDIA_RATE, startSpeed)
+        startPlayback()
+      }
+    }
 
     let frame = 0
-    const startedAt = performance.now()
+    let lastTickAt = performance.now()
     let lastUiUpdateAt = 0
     const tick = () => {
       const now = performance.now()
-      const elapsed = (now - startedAt) / 1000
+      const deltaSeconds = Math.min(0.25, (now - lastTickAt) / 1000)
+      lastTickAt = now
       const previous = currentTimeRef.current
-      const rawNext = media && !Number.isNaN(media.currentTime) ? media.currentTime : startTime + elapsed
-      const next = nextPlayableSourceTime(previous, rawNext, cuts, trimStart, trimEnd)
-      if (media && Math.abs(media.currentTime - next) > 0.04) {
-        media.currentTime = next
+      const segment = playableSegments.find((item) => previous >= item.sourceStart && previous < item.sourceEnd)
+      const speed = segment?.speed ?? 1
+      let rawNext: number
+      if (speed > MAX_MEDIA_RATE) {
+        if (!manualDrive) {
+          manualDrive = true
+          media?.pause()
+        }
+        rawNext = Math.min(segment ? segment.sourceEnd : trimEnd, previous + deltaSeconds * speed)
+      } else {
+        const rate = Math.max(MIN_MEDIA_RATE, speed)
+        if (media && media.playbackRate !== rate) {
+          media.playbackRate = rate
+        }
+        if (manualDrive) {
+          manualDrive = false
+          if (media) {
+            media.currentTime = previous
+            startPlayback()
+          }
+        }
+        rawNext = media && !Number.isNaN(media.currentTime) ? media.currentTime : previous + deltaSeconds * speed
       }
+      const next = nextPlayableSourceTime(previous, rawNext, cuts, trimStart, trimEnd)
       if (media) {
-        media.muted = audioMutedForSourceRef.current(next)
+        if (manualDrive) {
+          if (!media.seeking) {
+            media.currentTime = next
+          }
+        } else if (Math.abs(media.currentTime - next) > 0.04) {
+          media.currentTime = next
+        }
+        media.muted = manualDrive || audioMutedForSourceRef.current(next)
       }
       if (next >= lastPlayableEnd) {
         currentTimeRef.current = lastPlayableEnd
@@ -381,8 +443,11 @@ function MainApp() {
     return () => {
       cancelAnimationFrame(frame)
       media?.pause()
+      if (media) {
+        media.playbackRate = 1
+      }
     }
-  }, [cancelStepVideoFrameCallback, clip, cuts, isPlaying, trimEnd, trimStart])
+  }, [cancelStepVideoFrameCallback, clip, cuts, isPlaying, speedRanges, trimEnd, trimStart])
 
   const previewSrc = useMemo(() => {
     const resolved = resolvePreviewStillPath({
@@ -731,8 +796,8 @@ function MainApp() {
     if (!clip) {
       return []
     }
-    return buildDisplayClips(trimStart, trimEnd, cuts, timelineOffset)
-  }, [clip, cuts, timelineOffset, trimEnd, trimStart])
+    return buildDisplayClips(trimStart, trimEnd, cuts, timelineOffset, speedRanges)
+  }, [clip, cuts, speedRanges, timelineOffset, trimEnd, trimStart])
 
   const editedCurrentTime = useMemo(
     () => (clip ? sourceToEditedTime(currentTime, videoClipSegments) : 0),
@@ -743,12 +808,15 @@ function MainApp() {
     if (!clip) {
       return []
     }
-    return buildDisplayClips(audioTrimStart, audioTrimEnd, audioCuts, audioTimelineOffset)
-  }, [audioCuts, audioTimelineOffset, audioTrimEnd, audioTrimStart, clip])
+    return buildDisplayClips(audioTrimStart, audioTrimEnd, audioCuts, audioTimelineOffset, speedRanges)
+  }, [audioCuts, audioTimelineOffset, audioTrimEnd, audioTrimStart, clip, speedRanges])
 
   useEffect(() => {
     audioMutedForSourceRef.current = (sourceTime: number) => {
       if (!settings.includeAudio) {
+        return true
+      }
+      if (speedRanges.some((range) => range.muteAudio && sourceTime >= range.start && sourceTime < range.end)) {
         return true
       }
       const timelineTime = sourceToTimelineTime(sourceTime, videoClipSegments)
@@ -757,7 +825,7 @@ function MainApp() {
     if (playbackRef.current) {
       playbackRef.current.muted = audioMutedForSourceRef.current(currentTimeRef.current)
     }
-  }, [audioClipSegments, currentTime, settings.includeAudio, videoClipSegments])
+  }, [audioClipSegments, currentTime, settings.includeAudio, speedRanges, videoClipSegments])
 
   const refreshHistoryState = () => {
     const history = editHistoryRef.current
@@ -785,6 +853,7 @@ function MainApp() {
     audioTimelineOffset,
     cuts: cloneCuts(cuts),
     audioCuts: cloneCuts(audioCuts),
+    speedRanges: speedRanges.map((range) => ({ ...range })),
     crop: { ...crop },
     outputWidth,
     outputHeight,
@@ -801,6 +870,7 @@ function MainApp() {
     setAudioTimelineOffset(snapshot.audioTimelineOffset)
     setCuts(cloneCuts(snapshot.cuts))
     setAudioCuts(cloneCuts(snapshot.audioCuts))
+    setSpeedRanges(snapshot.speedRanges.map((range) => ({ ...range })))
     setCrop({ ...snapshot.crop })
     setOutputWidth(snapshot.outputWidth)
     setOutputHeight(snapshot.outputHeight)
@@ -809,7 +879,7 @@ function MainApp() {
     clearClipSelection()
     setPendingCutStart(null)
     if (clip) {
-      const nextSegments = buildDisplayClips(snapshot.trimStart, snapshot.trimEnd, snapshot.cuts, snapshot.timelineOffset)
+      const nextSegments = buildDisplayClips(snapshot.trimStart, snapshot.trimEnd, snapshot.cuts, snapshot.timelineOffset, snapshot.speedRanges)
       const nextSource = nextSegments.length > 0
         ? normalizeSourceToSegments(currentTimeRef.current, nextSegments)
         : clamp(currentTimeRef.current, snapshot.trimStart, snapshot.trimEnd)
@@ -909,6 +979,9 @@ function MainApp() {
       setAudioTimelineOffset(0)
       setCuts([])
       setAudioCuts([])
+      setSpeedRanges([])
+      setSpeedMarkStart(null)
+      setSpeedMarkEnd(null)
       setPendingCutStart(null)
       clearClipSelection()
       setCrop({ x: 0, y: 0, width: nextClip.width, height: nextClip.height })
@@ -1089,6 +1162,7 @@ function MainApp() {
         autoFit720,
         cuts,
         audioCuts,
+        speedRanges,
         settings,
       }
       const result = await runExportJob<ExportResult>(tauriInvoke, operation, 'export_clip', request)
@@ -1177,6 +1251,7 @@ function MainApp() {
         autoFit720,
         cuts,
         audioCuts,
+        speedRanges,
         settings,
       }
       const results = await runExportJob<BenchmarkResult[]>(tauriInvoke, operation, 'benchmark_encoders', request)
@@ -1606,17 +1681,118 @@ function MainApp() {
       const nextCuts = mergeCuts([...cuts, { start, end }])
       setCuts(nextCuts)
       setAudioCuts((current) => mergeCuts([...current, { start, end }]))
-      syncPlayheadToSegments(buildDisplayClips(trimStart, trimEnd, nextCuts, timelineOffset))
+      syncPlayheadToSegments(buildDisplayClips(trimStart, trimEnd, nextCuts, timelineOffset, speedRanges))
     } else if (targetTrack === 'audio') {
       setAudioCuts((current) => mergeCuts([...current, { start, end }]))
     } else {
       const nextCuts = mergeCuts([...cuts, { start, end }])
       setCuts(nextCuts)
-      syncPlayheadToSegments(buildDisplayClips(trimStart, trimEnd, nextCuts, timelineOffset))
+      syncPlayheadToSegments(buildDisplayClips(trimStart, trimEnd, nextCuts, timelineOffset, speedRanges))
     }
     clearClipSelection()
     finishEdit()
     setStatus(`Cut ${formatTime(cutStartEdited)} to ${formatTime(cutEndEdited)}`)
+  }
+
+  // The stretch the speed panel acts on: selected clips win over a marked range.
+  const speedTarget = useMemo(() => {
+    const selections = selectedClips.length > 0 ? selectedClips : selectedClip ? [selectedClip] : []
+    const segments = selections
+      .map((selection) => (selection.track === 'audio' ? audioClipSegments : videoClipSegments)[selection.index])
+      .filter(Boolean)
+    if (segments.length > 0) {
+      return {
+        start: Math.min(...segments.map((segment) => segment.sourceStart)),
+        end: Math.max(...segments.map((segment) => segment.sourceEnd)),
+        label: segments.length > 1 ? `${segments.length} selected clips` : 'Selected clip',
+      }
+    }
+    if (speedMarkStart !== null && speedMarkEnd !== null && Math.abs(speedMarkEnd - speedMarkStart) >= 0.033) {
+      return { start: Math.min(speedMarkStart, speedMarkEnd), end: Math.max(speedMarkStart, speedMarkEnd), label: 'Marked range' }
+    }
+    return null
+  }, [audioClipSegments, selectedClip, selectedClips, speedMarkEnd, speedMarkStart, videoClipSegments])
+
+  const speedTargetFootage = speedTarget ? keptSourceInRange(speedTarget, videoClipSegments) : 0
+
+  // Keep the length field in step when the target changes; the speed field stays as typed.
+  useEffect(() => {
+    const speed = Number(speedText)
+    if (speedTargetFootage > 0 && speed > 0) {
+      setSpeedLengthText(formatSeconds(speedTargetFootage / speed))
+      setSpeedLastEdited('speed')
+    } else if (speedTargetFootage <= 0) {
+      setSpeedLengthText('')
+    }
+    // Only re-derive when the footage changes, not on every keystroke.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [speedTargetFootage])
+
+  const changeSpeedText = (value: string) => {
+    setSpeedText(value)
+    setSpeedLastEdited('speed')
+    const speed = Number(value)
+    if (speed > 0 && speedTargetFootage > 0) {
+      setSpeedLengthText(formatSeconds(speedTargetFootage / clamp(speed, MIN_SPEED, MAX_SPEED)))
+    }
+  }
+
+  const changeSpeedLengthText = (value: string) => {
+    setSpeedLengthText(value)
+    setSpeedLastEdited('length')
+    const length = Number(value)
+    if (length > 0 && speedTargetFootage > 0) {
+      setSpeedText(formatSpeed(clamp(speedTargetFootage / length, MIN_SPEED, MAX_SPEED)))
+    }
+  }
+
+  const markSpeed = (edge: 'start' | 'end') => {
+    if (!clip) {
+      return
+    }
+    clearClipSelection()
+    if (edge === 'start') {
+      setSpeedMarkStart(currentTime)
+      setStatus(`Speed range start ${formatTime(editedCurrentTime)}`)
+    } else {
+      if (speedMarkStart === null) {
+        setSpeedMarkStart(currentTime)
+      }
+      setSpeedMarkEnd(currentTime)
+      setStatus(`Speed range end ${formatTime(editedCurrentTime)}`)
+    }
+  }
+
+  const applySpeed = (normal = false) => {
+    if (!clip || !speedTarget) {
+      setStatus('Select a clip or mark a range first')
+      return
+    }
+    const length = Number(speedLengthText)
+    const rawSpeed = normal
+      ? 1
+      : speedLastEdited === 'length' && length > 0 && speedTargetFootage > 0
+        ? speedTargetFootage / length
+        : Number(speedText)
+    if (!(rawSpeed > 0) || !Number.isFinite(rawSpeed)) {
+      setStatus('Enter a speed or a length')
+      return
+    }
+    const speed = clamp(rawSpeed, MIN_SPEED, MAX_SPEED)
+    beginEdit('Speed')
+    setSpeedRanges((current) => applySpeedRange(current, {
+      start: speedTarget.start,
+      end: speedTarget.end,
+      speed,
+      muteAudio: speedMuteAudio,
+    }))
+    clearClipSelection()
+    setSpeedMarkStart(null)
+    setSpeedMarkEnd(null)
+    finishEdit()
+    setStatus(speed === 1
+      ? 'Normal speed restored'
+      : `${formatSpeed(speed)}× speed: ${formatTime(speedTargetFootage)} plays in ${formatTime(speedTargetFootage / speed)}`)
   }
 
   const removeCut = () => {
@@ -1666,7 +1842,7 @@ function MainApp() {
       if (syncLinked) {
         setAudioCuts((current) => mergeCuts([...current, ...videoRanges]))
       }
-      syncPlayheadToSegments(buildDisplayClips(trimStart, trimEnd, nextCuts, timelineOffset))
+      syncPlayheadToSegments(buildDisplayClips(trimStart, trimEnd, nextCuts, timelineOffset, speedRanges))
     }
     if (audioRanges.length > 0) {
       setAudioCuts((current) => mergeCuts([...current, ...audioRanges]))
@@ -1726,6 +1902,9 @@ function MainApp() {
     setAudioTimelineOffset(0)
     setCuts([])
     setAudioCuts([])
+    setSpeedRanges([])
+    setSpeedMarkStart(null)
+    setSpeedMarkEnd(null)
     setPendingCutStart(null)
     clearClipSelection()
     setCrop({ x: 0, y: 0, width: clip.width, height: clip.height })
@@ -1767,6 +1946,7 @@ function MainApp() {
   const stepFrameFromKey = useEffectEvent(stepFrame)
   const togglePlaybackFromKey = useEffectEvent(togglePlayback)
   const toggleCutFromKey = useEffectEvent(toggleCut)
+  const markSpeedFromKey = useEffectEvent((edge: 'start' | 'end') => markSpeed(edge))
   const startCScrubFromKey = useEffectEvent(() => {
     cScrubModeRef.current = true
     setIsCScrubbing(true)
@@ -1876,6 +2056,11 @@ function MainApp() {
         event.preventDefault()
         toggleCutFromKey()
       }
+      if (event.key === '[' || event.key === ']') {
+        event.preventDefault()
+        markSpeedFromKey(event.key === '[' ? 'start' : 'end')
+        return
+      }
       if (event.key.toLowerCase() === 'c' && !event.repeat) {
         event.preventDefault()
         startCScrubFromKey()
@@ -1927,9 +2112,9 @@ function MainApp() {
     const sourceDuration = Math.max(clip?.durationSeconds ?? 0, 0)
     if (drag.mode === 'trim-start') {
       const trackEnd = drag.track === 'audio' ? audioTrimEnd : trimEnd
-      const sourceAt = snapSourceTime(drag.sourceAnchor + (secondsAt - drag.timelineAnchor), drag.track)
+      const sourceAt = snapSourceTime(drag.sourceAnchor + (secondsAt - drag.timelineAnchor) * drag.speed, drag.track)
       const nextStart = clamp(sourceAt, 0, Math.min(trackEnd - 0.033, sourceDuration))
-      const nextOffset = Math.max(0, drag.timelineOffsetAnchor + nextStart - drag.sourceAnchor)
+      const nextOffset = Math.max(0, drag.timelineOffsetAnchor + (nextStart - drag.sourceAnchor) / drag.speed)
       if (syncLinked) {
         setTrimStart(nextStart)
         setAudioTrimStart(nextStart)
@@ -1949,7 +2134,7 @@ function MainApp() {
     }
     if (drag.mode === 'trim-end') {
       const trackStart = drag.track === 'audio' ? audioTrimStart : trimStart
-      const sourceAt = snapSourceTime(drag.sourceAnchor + (secondsAt - drag.timelineAnchor), drag.track)
+      const sourceAt = snapSourceTime(drag.sourceAnchor + (secondsAt - drag.timelineAnchor) * drag.speed, drag.track)
       const nextEnd = clamp(sourceAt, Math.max(trackStart + 0.033, 0), sourceDuration)
       if (syncLinked) {
         setTrimEnd(nextEnd)
@@ -1965,7 +2150,7 @@ function MainApp() {
       return
     }
     if (drag.mode === 'cut-start' || drag.mode === 'cut-end') {
-      const sourceAt = snapSourceTime(drag.sourceAnchor + (secondsAt - drag.timelineAnchor), drag.track)
+      const sourceAt = snapSourceTime(drag.sourceAnchor + (secondsAt - drag.timelineAnchor) * drag.speed, drag.track)
       const activeCuts = drag.track === 'audio' ? audioCuts : cuts
       const trackStart = drag.track === 'audio' ? audioTrimStart : trimStart
       const trackEnd = drag.track === 'audio' ? audioTrimEnd : trimEnd
@@ -2056,7 +2241,7 @@ function MainApp() {
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as HTMLElement | null
-      if (!target?.closest('.timeline-clip')) {
+      if (!target?.closest('.timeline-clip, .speed-panel')) {
         clearClipSelection()
       }
     }
@@ -2200,19 +2385,30 @@ function MainApp() {
     event.currentTarget.setPointerCapture(event.pointerId)
   }
 
-  const edgeDragForSegment = (segment: DisplayClip, edge: 'left' | 'right', track: TimelineTrack): TimelineDragInput => {
+  // Edges that only mark a speed change have nothing to drag, so they get no handle.
+  const edgeDragForSegment = (segment: DisplayClip, edge: 'left' | 'right', track: TimelineTrack): TimelineDragInput | null => {
     const trackCuts = track === 'audio' ? audioCuts : cuts
+    const speed = segment.speed ?? 1
     if (edge === 'left') {
       const cutIndex = trackCuts.findIndex((cut) => Math.abs(cut.end - segment.sourceStart) < 0.01)
-      return cutIndex >= 0
-        ? { mode: 'cut-end', cutIndex, track, sourceAnchor: segment.sourceStart }
-        : { mode: 'trim-start', track, sourceAnchor: segment.sourceStart }
+      if (cutIndex >= 0) {
+        return { mode: 'cut-end', cutIndex, track, sourceAnchor: segment.sourceStart, speed }
+      }
+      const trackStart = track === 'audio' ? audioTrimStart : trimStart
+      return Math.abs(segment.sourceStart - trackStart) < 0.01
+        ? { mode: 'trim-start', track, sourceAnchor: segment.sourceStart, speed }
+        : null
     }
     const cutIndex = trackCuts.findIndex((cut) => Math.abs(cut.start - segment.sourceEnd) < 0.01)
-    return cutIndex >= 0
-      ? { mode: 'cut-start', cutIndex, track, sourceAnchor: segment.sourceEnd }
-      : { mode: 'trim-end', track, sourceAnchor: segment.sourceEnd }
+    if (cutIndex >= 0) {
+      return { mode: 'cut-start', cutIndex, track, sourceAnchor: segment.sourceEnd, speed }
+    }
+    const trackEnd = track === 'audio' ? audioTrimEnd : trimEnd
+    return Math.abs(segment.sourceEnd - trackEnd) < 0.01
+      ? { mode: 'trim-end', track, sourceAnchor: segment.sourceEnd, speed }
+      : null
   }
+
 
   const isClipSelected = (track: TimelineTrack, index: number) => {
     if (selectedClips.some((selection) => selection.track === track && selection.index === index)) {
@@ -2535,6 +2731,42 @@ function MainApp() {
                 Apply Max Length
               </Button>
               <Separator />
+              <div className="speed-panel space-y-3">
+                <div className="section-label">
+                  <FastForward className="size-4" />
+                  Speed / Timelapse
+                </div>
+                <div className="speed-target">
+                  {speedTarget
+                    ? `${speedTarget.label}: ${formatTime(speedTargetFootage)} of footage`
+                    : 'Select clips, or mark a range with [ and ]'}
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <Button variant="subtle" disabled={!clip} onClick={() => markSpeed('start')}>Mark Start</Button>
+                  <Button variant="subtle" disabled={!clip} onClick={() => markSpeed('end')}>Mark End</Button>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="inline-number">
+                    <Label>Speed</Label>
+                    <Input type="number" min={MIN_SPEED} step={0.5} value={speedText} onChange={(event) => changeSpeedText(event.target.value)} />
+                    <span>×</span>
+                  </div>
+                  <div className="inline-number">
+                    <Label>Length</Label>
+                    <Input type="number" min={0} step={1} value={speedLengthText} disabled={!speedTarget} onChange={(event) => changeSpeedLengthText(event.target.value)} />
+                    <span>s</span>
+                  </div>
+                </div>
+                <label className="speed-mute">
+                  <input type="checkbox" checked={speedMuteAudio} onChange={(event) => setSpeedMuteAudio(event.target.checked)} />
+                  Mute audio in changed range
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <Button variant="primary" disabled={!speedTarget} onClick={() => applySpeed()}>Apply Speed</Button>
+                  <Button variant="subtle" disabled={!speedTarget} onClick={() => applySpeed(true)}>Normal Speed</Button>
+                </div>
+              </div>
+              <Separator />
               <div className="section-label">
                 <CropIcon className="size-4" />
                 Crop
@@ -2759,7 +2991,7 @@ function MainApp() {
             <div className="video-track">
               {videoClipSegments.map((segment, index) => (
                 <div
-                  className={isClipSelected('video', index) ? 'video-clip timeline-clip selected' : 'video-clip timeline-clip'}
+                  className={`video-clip timeline-clip${segment.speed ? ' speed-clip' : ''}${isClipSelected('video', index) ? ' selected' : ''}`}
                   key={`video-${segment.start}-${segment.end}`}
                   onPointerDown={(event) => {
                     if (event.button !== 0) {
@@ -2774,11 +3006,14 @@ function MainApp() {
                   }}
                   style={timelineRangeStyle(segment.start, segment.end, timelineViewport)}
                 >
-                  <span className="clip-edge clip-edge-left" onPointerDown={(event) => beginTimelineDrag(event, edgeDragForSegment(segment, 'left', 'video'))} />
-                  <span className="clip-edge clip-edge-right" onPointerDown={(event) => beginTimelineDrag(event, edgeDragForSegment(segment, 'right', 'video'))} />
+                  {(['left', 'right'] as const).map((edge) => {
+                    const drag = edgeDragForSegment(segment, edge, 'video')
+                    return drag && <span className={`clip-edge clip-edge-${edge}`} key={edge} onPointerDown={(event) => beginTimelineDrag(event, drag)} />
+                  })}
                   {getSegmentFrames(segment).map((frame) => (
                     <img key={frame} src={convertFileSrc(frame)} alt="" />
                   ))}
+                  {segment.speed && <span className="speed-badge">{formatSpeed(segment.speed)}×</span>}
                   <strong>{index === 0 ? clipName : `${clipName} (${index + 1})`}</strong>
                 </div>
               ))}
@@ -2786,7 +3021,7 @@ function MainApp() {
             <div className={clip ? 'audio-track has-source' : 'audio-track'}>
               {audioClipSegments.map((segment, index) => (
                 <div
-                  className={isClipSelected('audio', index) ? 'audio-clip timeline-clip selected' : 'audio-clip timeline-clip'}
+                  className={`audio-clip timeline-clip${segment.speed ? ' speed-clip' : ''}${isClipSelected('audio', index) ? ' selected' : ''}`}
                   key={`audio-${segment.start}-${segment.end}`}
                   onPointerDown={(event) => {
                     if (event.button !== 0) {
@@ -2801,8 +3036,11 @@ function MainApp() {
                   }}
                   style={timelineRangeStyle(segment.start, segment.end, timelineViewport)}
                 >
-                  <span className="clip-edge clip-edge-left" onPointerDown={(event) => beginTimelineDrag(event, edgeDragForSegment(segment, 'left', 'audio'))} />
-                  <span className="clip-edge clip-edge-right" onPointerDown={(event) => beginTimelineDrag(event, edgeDragForSegment(segment, 'right', 'audio'))} />
+                  {(['left', 'right'] as const).map((edge) => {
+                    const drag = edgeDragForSegment(segment, edge, 'audio')
+                    return drag && <span className={`clip-edge clip-edge-${edge}`} key={edge} onPointerDown={(event) => beginTimelineDrag(event, drag)} />
+                  })}
+                  {segment.speed && <span className="speed-badge">{formatSpeed(segment.speed)}×</span>}
                   <TimelineWaveform
                     gainDb={settings.audioGainDb}
                     isLoading={isGeneratingWaveform}
@@ -2821,6 +3059,16 @@ function MainApp() {
                 style={timelineRangeStyle(
                   sourceToTimelineTime(Math.min(pendingCutStart, currentTime), videoClipSegments),
                   sourceToTimelineTime(Math.max(pendingCutStart, currentTime), videoClipSegments),
+                  timelineViewport,
+                )}
+              />
+            )}
+            {speedMarkStart !== null && (
+              <div
+                className="speed-mark-band"
+                style={timelineRangeStyle(
+                  sourceToTimelineTime(Math.min(speedMarkStart, speedMarkEnd ?? currentTime), videoClipSegments),
+                  sourceToTimelineTime(Math.max(speedMarkStart, speedMarkEnd ?? currentTime), videoClipSegments),
                   timelineViewport,
                 )}
               />
@@ -3447,6 +3695,11 @@ function editSnapshotsEqual(left: EditSnapshot, right: EditSnapshot) {
     && left.crop.height === right.crop.height
     && cutsEqual(left.cuts, right.cuts)
     && cutsEqual(left.audioCuts, right.audioCuts)
+    && left.speedRanges.length === right.speedRanges.length
+    && left.speedRanges.every((range, index) => {
+      const other = right.speedRanges[index]
+      return range.start === other.start && range.end === other.end && range.speed === other.speed && range.muteAudio === other.muteAudio
+    })
 }
 
 function cutsEqual(left: CutRange[], right: CutRange[]) {
@@ -3500,81 +3753,25 @@ function nextPlayableSourceTime(previous: number, rawNext: number, cuts: CutRang
   return clamp(next, trimStart, trimEnd)
 }
 
-function buildDisplayClips(start: number, end: number, cuts: CutRange[], offset = 0) {
-  const ordered = [...cuts].sort((a, b) => a.start - b.start)
-  const segments: DisplayClip[] = []
-  let cursor = start
-  let timelineCursor = Math.max(0, offset)
-  for (const cut of ordered) {
-    const cutStart = clamp(cut.start, start, end)
-    const cutEnd = clamp(cut.end, start, end)
-    if (cutEnd <= cutStart) {
-      continue
-    }
-    if (cutStart > cursor) {
-      const length = cutStart - cursor
-      segments.push({ start: timelineCursor, end: timelineCursor + length, sourceStart: cursor, sourceEnd: cutStart })
-      timelineCursor += length
-    }
-    cursor = Math.max(cursor, cutEnd)
-  }
-  if (cursor < end) {
-    const length = end - cursor
-    segments.push({ start: timelineCursor, end: timelineCursor + length, sourceStart: cursor, sourceEnd: end })
-  }
-  return segments
+function buildDisplayClips(start: number, end: number, cuts: CutRange[], offset = 0, speedRanges: SpeedRange[] = []): DisplayClip[] {
+  return buildTimelineSegments(start, end, cuts, offset, speedRanges)
 }
 
-function sourceToTimelineTime(sourceSeconds: number, clips: DisplayClip[]) {
-  if (clips.length === 0) {
-    return 0
-  }
-  for (const clip of clips) {
-    if (sourceSeconds >= clip.sourceStart && sourceSeconds <= clip.sourceEnd) {
-      return clip.start + (sourceSeconds - clip.sourceStart)
-    }
-  }
-  const previous = [...clips].reverse().find((clip) => sourceSeconds >= clip.sourceEnd)
-  if (previous) {
-    return previous.end
-  }
-  return clips[0].start
+function formatSpeed(speed: number) {
+  return speed >= 10 ? String(Math.round(speed * 10) / 10) : String(Math.round(speed * 100) / 100)
 }
 
-function timelineToSourceTime(timelineSeconds: number, clips: DisplayClip[]) {
-  if (clips.length === 0) {
-    return 0
-  }
-  for (const clip of clips) {
-    if (timelineSeconds >= clip.start && timelineSeconds <= clip.end) {
-      return clip.sourceStart + (timelineSeconds - clip.start)
-    }
-  }
-  const previous = [...clips].reverse().find((clip) => timelineSeconds >= clip.end)
-  if (previous) {
-    return previous.sourceEnd
-  }
-  return clips[0].sourceStart
+function formatSeconds(value: number) {
+  return String(Math.round(value * 100) / 100)
 }
+
+
+
 
 function timelineHasClipAt(timelineSeconds: number, clips: DisplayClip[]) {
   return clips.some((clip) => timelineSeconds >= clip.start && timelineSeconds <= clip.end)
 }
 
-function sourceEndForKeptDuration(clips: DisplayClip[], maxSeconds: number) {
-  if (clips.length === 0) {
-    return 0
-  }
-  let remaining = Math.max(0, maxSeconds)
-  for (const clip of clips) {
-    const length = Math.max(0, clip.end - clip.start)
-    if (remaining <= length) {
-      return clip.sourceStart + remaining
-    }
-    remaining -= length
-  }
-  return clips[clips.length - 1].sourceEnd
-}
 
 function uniqueClipSelections(selections: ClipSelection[]) {
   const seen = new Set<string>()
