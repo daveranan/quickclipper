@@ -123,17 +123,25 @@ export function resolvePreviewStillPath(options: {
   if (options.isPlaying && !options.exactFrame) {
     return null
   }
-  if (options.exactFrame) {
-    return options.exactFrame
+  // Never fall back to low-res timeline filmstrip thumbnails in the viewer.
+  return options.exactFrame
+}
+
+export function sampleSegmentFrames(frames: string[], desired: number) {
+  if (frames.length === 0 || desired <= 0) {
+    return []
   }
-  if (options.suppressProxyCache) {
-    return null
+  if (frames.length >= desired) {
+    const step = Math.max(1, Math.floor(frames.length / desired))
+    return frames.filter((_, index) => index % step === 0).slice(0, desired)
   }
-  if (!options.preview || options.preview.frames.length === 0) {
-    return null
-  }
-  const index = cachedPreviewIndex(options.currentTime, options.preview.fps, options.preview.frames.length)
-  return index === null ? null : options.preview.frames[index]
+  // Repeat tiles evenly when zoomed in so the filmstrip stays full without gaps.
+  return Array.from({ length: desired }, (_, index) => {
+    const frameIndex = desired === 1
+      ? 0
+      : Math.min(frames.length - 1, Math.floor((index / desired) * frames.length))
+    return frames[frameIndex]
+  })
 }
 
 export function selectViewerDrawSource(state: ViewerDrawState): ViewerDrawSource {

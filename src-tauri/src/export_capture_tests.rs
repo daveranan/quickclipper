@@ -388,7 +388,7 @@ fn exact_frame_and_screenshot_select_active_frame_without_jumping_ahead() {
         );
     }
 
-    let cache = prepare_preview_cache(source.to_string_lossy().to_string(), 12, 1.0, settings.clone()).unwrap();
+    let cache = prepare_preview_cache_sync(source.to_string_lossy().to_string(), 2, 1.0, settings.clone()).unwrap();
     assert!(!cache.frames.is_empty(), "preview cache produced no frames");
     let first_png = hidden_command(&settings.ffmpeg_path)
         .args([
@@ -476,4 +476,99 @@ fn speed_ranges_change_exported_duration() {
             info.duration_seconds
         );
     }
+}
+
+#[test]
+fn input_seek_trim_and_cut_exports_preserve_exact_frames() {
+    if !ffmpeg_available() {
+        eprintln!("ffmpeg unavailable; skipping seek frame-accuracy test");
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let source = folder.path().join("three_colors.mp4");
+    // 3s video: [0..1) red, [1..2) green, [2..3) blue.
+    run_command(
+        "ffmpeg",
+        &[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:size=128x128:rate=30:duration=1[r];color=lime:size=128x128:rate=30:duration=1[g];color=blue:size=128x128:rate=30:duration=1[b];[r][g][b]concat=n=3:v=1:a=0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            &source.to_string_lossy(),
+        ],
+        "Three-color fixture failed",
+    )
+    .unwrap();
+
+    let info = probe_video_file(&AppSettings::default(), &source, &source)
+        .unwrap()
+        .unwrap();
+    assert!(info.browser_safe, "H.264 yuv420p mp4 should be browser_safe");
+
+    let control = ExportControl::default();
+    let settings = AppSettings::default();
+
+    // 1. Simple trim starting at 1.0s (should be green [0..1) then blue [1..2)).
+    let trimmed = folder.path().join("trimmed.mp4");
+    let mut trim_req = request(&source, &trimmed);
+    trim_req.start = 1.0;
+    trim_req.end = 3.0;
+    trim_req.audio_start = 1.0;
+    trim_req.audio_end = 3.0;
+    trim_req.crop = Crop { x: 0, y: 0, width: 128, height: 128 };
+    trim_req.output_width = 128;
+    trim_req.output_height = 128;
+    export_to_path(&trim_req, "x264-medium", &trimmed.to_string_lossy(), &control).unwrap();
+    let p_green = extract_screenshot(&trimmed.to_string_lossy(), 0.25, &settings).unwrap();
+    let p_blue = extract_screenshot(&trimmed.to_string_lossy(), 1.25, &settings).unwrap();
+    assert!(p_green.get_pixel(64, 64).0[1] > 200 && p_green.get_pixel(64, 64).0[0] < 40);
+    assert!(p_blue.get_pixel(64, 64).0[2] > 200 && p_blue.get_pixel(64, 64).0[1] < 40);
+
+    // 2. Cut export starting at 1.0s with cut [1.5..2.0]: should keep [1.0..1.5] green + [2.0..3.0] blue.
+    let cut_out = folder.path().join("cut.mp4");
+    let mut cut_req = request(&source, &cut_out);
+    cut_req.start = 1.0;
+    cut_req.end = 3.0;
+    cut_req.audio_start = 1.0;
+    cut_req.audio_end = 3.0;
+    cut_req.cuts = vec![CutRange { start: 1.5, end: 2.0 }];
+    cut_req.audio_cuts = cut_req.cuts.clone();
+    cut_req.crop = Crop { x: 0, y: 0, width: 128, height: 128 };
+    cut_req.output_width = 128;
+    cut_req.output_height = 128;
+    export_to_path(&cut_req, "x264-medium", &cut_out.to_string_lossy(), &control).unwrap();
+    let cut_info = probe_video_file(&settings, &cut_out, &cut_out).unwrap().unwrap();
+    assert!((cut_info.duration_seconds - 1.5).abs() < 0.15);
+    let c_green = extract_screenshot(&cut_out.to_string_lossy(), 0.2, &settings).unwrap();
+    let c_blue = extract_screenshot(&cut_out.to_string_lossy(), 0.8, &settings).unwrap();
+    assert!(c_green.get_pixel(64, 64).0[1] > 200 && c_green.get_pixel(64, 64).0[0] < 40);
+    assert!(c_blue.get_pixel(64, 64).0[2] > 200 && c_blue.get_pixel(64, 64).0[1] < 40);
+}
+
+#[test]
+fn prune_preview_cache_dir_clears_old_sessions() {
+    let folder = tempfile::tempdir().unwrap();
+    let nested = folder.path().join("session-1");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("frame_000001.jpg"), b"jpg").unwrap();
+    fs::write(folder.path().join("playback-old.mp4"), b"mp4").unwrap();
+    prune_preview_cache_dir(folder.path());
+    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
 }

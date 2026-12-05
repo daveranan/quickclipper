@@ -13,6 +13,7 @@ import {
   planSeekedFollowUp,
   planVideoSeek,
   resolvePreviewStillPath,
+  sampleSegmentFrames,
   selectViewerDrawSource,
   sourceToEditedTime,
   timelineDurationForEdited,
@@ -84,8 +85,8 @@ test('isVideoSettledForFrame rejects adjacent frames in strict exact-step mode',
   assert.equal(isVideoSettledForFrame(target - 0.02, target, 30, false), true)
 })
 
-test('resolvePreviewStillPath suppresses the 12fps proxy cache during stepping and exact loading', () => {
-  const preview = { fps: 12, frames: ['f0.jpg', 'f1.jpg', 'f2.jpg'] }
+test('resolvePreviewStillPath only returns exact frames and never falls back to filmstrip thumbnails', () => {
+  const preview = { fps: 2, frames: ['f0.jpg', 'f1.jpg', 'f2.jpg'] }
   assert.equal(
     resolvePreviewStillPath({ isPlaying: false, exactFrame: null, suppressProxyCache: true, currentTime: 0.1, preview }),
     null,
@@ -95,13 +96,20 @@ test('resolvePreviewStillPath suppresses the 12fps proxy cache during stepping a
     'exact.jpg',
   )
   assert.equal(
-    resolvePreviewStillPath({ isPlaying: false, exactFrame: null, suppressProxyCache: false, currentTime: 0.083, preview }),
-    'f1.jpg',
-  )
-  assert.equal(
-    resolvePreviewStillPath({ isPlaying: true, exactFrame: null, suppressProxyCache: false, currentTime: 0.083, preview }),
+    resolvePreviewStillPath({ isPlaying: false, exactFrame: null, suppressProxyCache: false, currentTime: 0.5, preview }),
     null,
   )
+  assert.equal(
+    resolvePreviewStillPath({ isPlaying: true, exactFrame: null, suppressProxyCache: false, currentTime: 0.5, preview }),
+    null,
+  )
+})
+
+test('sampleSegmentFrames repeats tiles evenly when zoomed in so filmstrips have no gaps', () => {
+  assert.deepEqual(sampleSegmentFrames([], 10), [])
+  assert.deepEqual(sampleSegmentFrames(['a.jpg'], 4), ['a.jpg', 'a.jpg', 'a.jpg', 'a.jpg'])
+  assert.deepEqual(sampleSegmentFrames(['a.jpg', 'b.jpg'], 6), ['a.jpg', 'a.jpg', 'a.jpg', 'b.jpg', 'b.jpg', 'b.jpg'])
+  assert.deepEqual(sampleSegmentFrames(['a.jpg', 'b.jpg', 'c.jpg', 'd.jpg'], 2), ['a.jpg', 'c.jpg'])
 })
 
 test('selectViewerDrawSource holds previous frame until true frame settles without flashing proxy', () => {

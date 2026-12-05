@@ -82,6 +82,7 @@ import {
   planSeekedFollowUp,
   planVideoSeek,
   resolvePreviewStillPath,
+  sampleSegmentFrames,
   selectViewerDrawSource,
   sourceToEditedTime,
   timelineDurationForEdited,
@@ -992,43 +993,61 @@ function MainApp() {
       setTimelineStart(0)
       editHistoryRef.current = { past: [], future: [], activeLabel: null }
       refreshHistoryState()
-      setStatus('Preparing preview cache')
-      setIsPreparing(true)
       setIsGeneratingWaveform(true)
+
+      // Thumbnails and waveform fill in independently without blocking playback.
+      void tauriInvoke<PreviewCache>('prepare_preview_cache', {
+        inputPath: nextClip.path,
+        fps: 2,
+        maxSeconds: nextClip.durationSeconds,
+        settings,
+      })
+        .then((cache) => {
+          if (clipEpoch === clipEpochRef.current) {
+            setPreview(cache)
+          }
+        })
+        .catch(() => {
+          // Filmstrip thumbnails are optional; playback and editing still work.
+        })
+
+      void tauriInvoke<WaveformPeakData>('generate_waveform', {
+        inputPath: nextClip.path,
+        points: clamp(Math.ceil(nextClip.durationSeconds * 600), 12000, 65536),
+        settings,
+      })
+        .then((data) => {
+          if (clipEpoch === clipEpochRef.current) {
+            setWaveform(data)
+          }
+        })
+        .catch(() => {
+          // Waveform is optional; leave empty on failure.
+        })
+        .finally(() => {
+          if (clipEpoch === clipEpochRef.current) {
+            setIsGeneratingWaveform(false)
+          }
+        })
+
+      if (nextClip.browserSafe) {
+        setPlaybackPath(nextClip.path)
+        setIsPreparing(false)
+        setStatus('Clip ready')
+        return
+      }
+
+      setStatus('Preparing playback')
+      setIsPreparing(true)
       try {
-        const [playbackResult, cacheResult, waveformResult] = await Promise.allSettled([
-          tauriInvoke<string>('prepare_playback_source', {
-            inputPath: nextClip.path,
-            settings,
-          }),
-          tauriInvoke<PreviewCache>('prepare_preview_cache', {
-            inputPath: nextClip.path,
-            fps: Math.min(settings.frameRate, 12),
-            maxSeconds: Math.min(nextClip.durationSeconds, 180),
-            settings,
-          }),
-          tauriInvoke<WaveformPeakData>('generate_waveform', {
-            inputPath: nextClip.path,
-            points: clamp(Math.ceil(nextClip.durationSeconds * 600), 12000, 65536),
-            settings,
-          }),
-        ])
+        const playback = await tauriInvoke<string>('prepare_playback_source', {
+          inputPath: nextClip.path,
+          settings,
+        })
         if (clipEpoch !== clipEpochRef.current) {
           return
         }
-        if (playbackResult.status === 'fulfilled') {
-          setPlaybackPath(playbackResult.value)
-        } else {
-          setStatus(shortError(playbackResult.reason))
-        }
-        if (cacheResult.status === 'fulfilled') {
-          setPreview(cacheResult.value)
-        } else {
-          setStatus(shortError(cacheResult.reason))
-        }
-        if (waveformResult.status === 'fulfilled') {
-          setWaveform(waveformResult.value)
-        }
+        setPlaybackPath(playback)
         setStatus('Clip ready')
       } catch (error) {
         if (clipEpoch === clipEpochRef.current) {
@@ -1037,7 +1056,6 @@ function MainApp() {
       } finally {
         if (clipEpoch === clipEpochRef.current) {
           setIsPreparing(false)
-          setIsGeneratingWaveform(false)
         }
       }
     },
@@ -2306,8 +2324,7 @@ function MainApp() {
     const frames = preview.frames.slice(startIndex, endIndex)
     const visibleShare = (segment.end - segment.start) / Math.max(0.001, timelineViewport.span)
     const desired = clamp(Math.ceil(visibleShare * 42), 1, 36)
-    const step = Math.max(1, Math.floor(frames.length / desired))
-    return frames.filter((_, index) => index % step === 0).slice(0, desired)
+    return sampleSegmentFrames(frames, desired)
   }
 
   const selectClipsInMarquee = (element: HTMLElement, selection: NonNullable<MarqueeSelection>) => {
@@ -2658,6 +2675,7 @@ function MainApp() {
                   }
                   bumpViewerDraw()
                 }}
+                onLoadedData={() => bumpViewerDraw()}
                 onSeeked={handleVideoSeeked}
               />
             )}
@@ -3010,8 +3028,8 @@ function MainApp() {
                     const drag = edgeDragForSegment(segment, edge, 'video')
                     return drag && <span className={`clip-edge clip-edge-${edge}`} key={edge} onPointerDown={(event) => beginTimelineDrag(event, drag)} />
                   })}
-                  {getSegmentFrames(segment).map((frame) => (
-                    <img key={frame} src={convertFileSrc(frame)} alt="" />
+                  {getSegmentFrames(segment).map((frame, tileIndex) => (
+                    <img key={`${frame}-${tileIndex}`} src={convertFileSrc(frame)} alt="" />
                   ))}
                   {segment.speed && <span className="speed-badge">{formatSpeed(segment.speed)}×</span>}
                   <strong>{index === 0 ? clipName : `${clipName} (${index + 1})`}</strong>

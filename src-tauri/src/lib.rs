@@ -44,8 +44,147 @@ struct ActiveRecording {
     child: Child,
     overlay_child: Option<RecordingOverlay>,
     audio: Option<LoopbackRecording>,
+    /// Audio lead measured from FFmpeg's launch. Used only when the recorder's
+    /// log never says when its first frame arrived.
     audio_lead_seconds: f64,
+    log: Option<RecordingLog>,
     path: PathBuf,
+}
+
+/// How many progress lines are read before the first frame's time is settled:
+/// about two seconds' worth, so a slow first few frames on a busy machine
+/// cannot make the video look like it started later than it did.
+const FIRST_FRAME_PROGRESS_LINES: usize = 20;
+const RECORDING_LOG_KEEP_BYTES: usize = 32 * 1024;
+
+/// Reads the recorder's stderr while it runs, so a long recording can never
+/// fill the pipe, and works out when the first frame was captured.
+struct RecordingLog {
+    thread: thread::JoinHandle<RecordingLogOutput>,
+}
+
+#[derive(Default)]
+struct RecordingLogOutput {
+    /// The start and the end of what FFmpeg printed.
+    text: String,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    first_frame_at: Option<Instant>,
+}
+
+impl RecordingLog {
+    /// Returns once FFmpeg has exited and closed its stderr.
+    fn finish(self) -> RecordingLogOutput {
+        self.thread.join().unwrap_or_default()
+    }
+}
+
+/// Frames written and the timestamp of the last one, from an FFmpeg progress
+/// line such as `frame=   12 fps=0.0 q=12.0 size=0KiB time=00:00:00.21 ...`.
+fn parse_recording_progress(line: &str) -> Option<(u64, f64)> {
+    let rest = line.trim_start().strip_prefix("frame=")?;
+    let frames = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+    let time = rest.split("time=").nth(1)?.split_whitespace().next()?;
+    let mut seconds = 0.0;
+    for part in time.split(':') {
+        let value = part.parse::<f64>().ok()?;
+        if part.starts_with('-') || !value.is_finite() || value < 0.0 {
+            return None;
+        }
+        seconds = seconds * 60.0 + value;
+    }
+    Some((frames, seconds))
+}
+
+/// FFmpeg needs a moment to deliver its first frame, and the file's timeline
+/// starts at that frame, not at launch. A progress line printed at time `T`
+/// reporting `time=t` means the first frame was captured at about `T - t`.
+/// Encoding and printing only ever add delay, so the earliest of the first few
+/// estimates is the closest. `on_first_frame` is called exactly once.
+fn watch_recording_log<R: Read + Send + 'static>(
+    mut stderr: R,
+    on_first_frame: impl FnOnce(Option<Instant>) + Send + 'static,
+) -> RecordingLog {
+    let thread = thread::spawn(move || {
+        let mut on_first_frame = Some(on_first_frame);
+        let mut first_frame_at: Option<Instant> = None;
+        let mut estimates = 0usize;
+        let mut head: Vec<u8> = Vec::new();
+        let mut tail: Vec<u8> = Vec::new();
+        let mut dropped_middle = false;
+        let mut line: Vec<u8> = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let read = match stderr.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            let arrived = Instant::now();
+            let chunk = &buffer[..read];
+            let room = RECORDING_LOG_KEEP_BYTES.saturating_sub(head.len());
+            let (for_head, for_tail) = chunk.split_at(room.min(chunk.len()));
+            head.extend_from_slice(for_head);
+            tail.extend_from_slice(for_tail);
+            if tail.len() > RECORDING_LOG_KEEP_BYTES * 2 {
+                let excess = tail.len() - RECORDING_LOG_KEEP_BYTES;
+                tail.drain(..excess);
+                dropped_middle = true;
+            }
+            if on_first_frame.is_none() {
+                continue;
+            }
+            for &byte in chunk {
+                if byte != b'\r' && byte != b'\n' {
+                    if line.len() < 512 {
+                        line.push(byte);
+                    }
+                    continue;
+                }
+                let estimate = parse_recording_progress(&String::from_utf8_lossy(&line))
+                    .filter(|(frames, _)| *frames > 0)
+                    .and_then(|(_, seconds)| Duration::try_from_secs_f64(seconds).ok())
+                    .and_then(|written| arrived.checked_sub(written));
+                line.clear();
+                if let Some(estimate) = estimate {
+                    first_frame_at =
+                        Some(first_frame_at.map_or(estimate, |best| best.min(estimate)));
+                    estimates += 1;
+                }
+            }
+            if estimates >= FIRST_FRAME_PROGRESS_LINES {
+                if let Some(notify) = on_first_frame.take() {
+                    notify(first_frame_at);
+                }
+            }
+        }
+        if let Some(notify) = on_first_frame.take() {
+            notify(first_frame_at);
+        }
+        let mut text = String::from_utf8_lossy(&head).into_owned();
+        if dropped_middle {
+            text.push_str("\n...\n");
+        }
+        text.push_str(&String::from_utf8_lossy(&tail));
+        RecordingLogOutput {
+            text,
+            first_frame_at,
+        }
+    });
+    RecordingLog { thread }
+}
+
+/// How much earlier than the video the audio capture started.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn audio_lead_from_first_frame(
+    first_frame_at: Option<Instant>,
+    audio_started_at: Instant,
+    fallback_seconds: f64,
+) -> f64 {
+    first_frame_at.map_or(fallback_seconds, |first_frame_at| {
+        first_frame_at
+            .checked_duration_since(audio_started_at)
+            .unwrap_or_default()
+            .as_secs_f64()
+    })
 }
 
 impl Drop for AppState {
@@ -57,9 +196,27 @@ impl Drop for AppState {
     }
 }
 
+enum LoopbackAudio {
+    /// Encoded while recording, already starting where the video starts.
+    Aac(PathBuf),
+    /// Everything captured, plus how long after capture it was played. It is
+    /// trimmed to the video's start when it is muxed.
+    Wav(PathBuf, f64),
+}
+
+impl LoopbackAudio {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Aac(path) | Self::Wav(path, _) => path,
+        }
+    }
+}
+
 struct LoopbackRecording {
     stop: Arc<AtomicBool>,
-    thread: thread::JoinHandle<Result<Option<PathBuf>, String>>,
+    #[cfg(windows)]
+    lead_sender: Option<mpsc::SyncSender<f64>>,
+    thread: thread::JoinHandle<Result<Option<LoopbackAudio>, String>>,
     started_at: Instant,
 }
 
@@ -190,6 +347,7 @@ pub struct VideoInfo {
     height: u32,
     duration_seconds: f64,
     frame_rate: Option<f64>,
+    browser_safe: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -405,7 +563,39 @@ fn open_video_dialog(settings: AppSettings) -> Result<Option<VideoInfo>, String>
 }
 
 #[tauri::command]
-fn prepare_preview_cache(
+async fn prepare_preview_cache(
+    input_path: String,
+    fps: u32,
+    max_seconds: f64,
+    settings: AppSettings,
+) -> Result<PreviewCache, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        prepare_preview_cache_sync(input_path, fps, max_seconds, settings)
+    })
+    .await
+    .map_err(|error| format!("Preview cache worker failed: {error}"))?
+}
+
+fn collect_preview_frames(folder: &Path) -> Result<Vec<String>, String> {
+    let mut frames: Vec<String> = fs::read_dir(folder)
+        .map_err(|error| error.to_string())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "jpg"))
+        .map(|path| path.to_string_lossy().to_string())
+        .collect();
+    frames.sort();
+    Ok(frames)
+}
+
+fn count_showinfo_frames(stderr: &str) -> usize {
+    stderr
+        .lines()
+        .filter(|line| line.contains("Parsed_showinfo") && line.contains(" n:"))
+        .count()
+}
+
+fn prepare_preview_cache_sync(
     input_path: String,
     fps: u32,
     max_seconds: f64,
@@ -414,35 +604,66 @@ fn prepare_preview_cache(
     let folder = preview_root()?.join(Uuid::new_v4().to_string());
     fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
     let pattern = folder.join("frame_%06d.jpg");
-    let fps = fps.clamp(4, 12);
-    let max_seconds = max_seconds.clamp(1.0, 180.0);
-    let filter = format!("fps={}:round=up,scale=1280:-2", fps);
-    run_command(
-        &settings.ffmpeg_path,
-        &[
+    let pattern_str = pattern.to_string_lossy().to_string();
+    let fps = fps.clamp(1, 12);
+    let keyframe_filter = format!("showinfo,fps={}:round=up,scale=240:-2", fps);
+
+    // Fast path: decode keyframes only at 240px across the whole clip.
+    let output = hidden_command(&settings.ffmpeg_path)
+        .args([
             "-hide_banner",
             "-y",
+            "-skip_frame",
+            "nokey",
             "-i",
             &input_path,
-            "-t",
-            &seconds(max_seconds),
             "-vf",
-            &filter,
+            &keyframe_filter,
             "-q:v",
             "5",
-            &pattern.to_string_lossy(),
-        ],
-        "Preview cache failed",
-    )?;
+            &pattern_str,
+        ])
+        .output()
+        .map_err(|error| format!("Preview cache failed: {error}"))?;
 
-    let mut frames: Vec<String> = fs::read_dir(&folder)
-        .map_err(|error| error.to_string())?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "jpg"))
-        .map(|path| path.to_string_lossy().to_string())
-        .collect();
-    frames.sort();
+    let mut frames = if output.status.success() {
+        collect_preview_frames(&folder)?
+    } else {
+        Vec::new()
+    };
+
+    let keyframes_decoded = count_showinfo_frames(&String::from_utf8_lossy(&output.stderr));
+    let clip_seconds = if max_seconds.is_finite() && max_seconds > 0.0 {
+        max_seconds
+    } else {
+        frames.len() as f64 / fps as f64
+    };
+    let sparse_keyframes = clip_seconds >= 10.0
+        && (keyframes_decoded as f64) < (clip_seconds / 15.0).max(2.0);
+
+    // Fall back to full decode at low rate if keyframes were missing or too sparse.
+    if frames.is_empty() || sparse_keyframes {
+        for frame in &frames {
+            let _ = fs::remove_file(frame);
+        }
+        let fallback_filter = format!("fps={}:round=up,scale=240:-2", fps);
+        run_command(
+            &settings.ffmpeg_path,
+            &[
+                "-hide_banner",
+                "-y",
+                "-i",
+                &input_path,
+                "-vf",
+                &fallback_filter,
+                "-q:v",
+                "5",
+                &pattern_str,
+            ],
+            "Preview cache failed",
+        )?;
+        frames = collect_preview_frames(&folder)?;
+    }
 
     Ok(PreviewCache {
         folder: folder.to_string_lossy().to_string(),
@@ -452,7 +673,16 @@ fn prepare_preview_cache(
 }
 
 #[tauri::command]
-fn prepare_playback_source(input_path: String, settings: AppSettings) -> Result<String, String> {
+async fn prepare_playback_source(
+    input_path: String,
+    settings: AppSettings,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || prepare_playback_source_sync(input_path, settings))
+        .await
+        .map_err(|error| format!("Playback proxy worker failed: {error}"))?
+}
+
+fn prepare_playback_source_sync(input_path: String, settings: AppSettings) -> Result<String, String> {
     if is_browser_safe_playback(&settings, Path::new(&input_path))? {
         return Ok(input_path);
     }
@@ -626,7 +856,17 @@ async fn extract_exact_frame(
 }
 
 #[tauri::command]
-fn generate_waveform(
+async fn generate_waveform(
+    input_path: String,
+    points: u32,
+    settings: AppSettings,
+) -> Result<WaveformPeakData, String> {
+    tauri::async_runtime::spawn_blocking(move || generate_waveform_sync(input_path, points, settings))
+        .await
+        .map_err(|error| format!("Waveform worker failed: {error}"))?
+}
+
+fn generate_waveform_sync(
     input_path: String,
     points: u32,
     settings: AppSettings,
@@ -1347,16 +1587,14 @@ fn build_audio_only_export_args(
     profile: AudioWavProfile,
     duration: f64,
 ) -> Vec<String> {
-    let mut args = vec![
-        "-hide_banner".to_string(),
-        "-y".to_string(),
-        "-i".to_string(),
-        request.input_path.clone(),
-    ];
+    let mut args = vec!["-hide_banner".to_string(), "-y".to_string()];
     if request.audio_cuts.is_empty() && request.speed_ranges.is_empty() {
+        if request.audio_start > 0.000_5 {
+            args.extend(["-ss".to_string(), seconds(request.audio_start)]);
+        }
         args.extend([
-            "-ss".to_string(),
-            seconds(request.audio_start),
+            "-i".to_string(),
+            request.input_path.clone(),
             "-t".to_string(),
             seconds(duration),
             "-map".to_string(),
@@ -1369,9 +1607,15 @@ fn build_audio_only_export_args(
             ]);
         }
     } else {
+        let seek_offset = seek_seconds(audio_kept.first().map(|(start, _)| *start).unwrap_or(0.0));
+        if seek_offset > 0.000_5 {
+            args.extend(["-ss".to_string(), seconds(seek_offset)]);
+        }
         args.extend([
+            "-i".to_string(),
+            request.input_path.clone(),
             "-filter_complex".to_string(),
-            build_audio_only_filter(request, audio_kept),
+            build_audio_only_filter(request, audio_kept, seek_offset),
             "-map".to_string(),
             "[outa]".to_string(),
         ]);
@@ -1391,7 +1635,11 @@ fn build_audio_only_export_args(
     args
 }
 
-fn build_audio_only_filter(request: &ExportRequest, audio_kept: &[(f64, f64)]) -> String {
+fn build_audio_only_filter(
+    request: &ExportRequest,
+    audio_kept: &[(f64, f64)],
+    seek_offset: f64,
+) -> String {
     let pieces = speed_pieces(audio_kept, &request.speed_ranges);
     let mut parts = Vec::new();
     for (index, piece) in pieces.iter().enumerate() {
@@ -1402,7 +1650,7 @@ fn build_audio_only_filter(request: &ExportRequest, audio_kept: &[(f64, f64)]) -
         };
         parts.push(format!(
             "{}{}",
-            audio_piece_filter(piece, request.settings.audio_gain_db),
+            audio_piece_filter(piece, request.settings.audio_gain_db, seek_offset),
             output
         ));
     }
@@ -1417,11 +1665,11 @@ fn build_audio_only_filter(request: &ExportRequest, audio_kept: &[(f64, f64)]) -
 }
 
 /// Trims one piece of source audio and retimes it so it lasts as long as its video.
-fn audio_piece_filter(piece: &SpeedPiece, gain_db: f64) -> String {
+fn audio_piece_filter(piece: &SpeedPiece, gain_db: f64, seek_offset: f64) -> String {
     let mut filter = format!(
         "[0:a]atrim=start={}:end={},asetpts=PTS-STARTPTS",
-        seconds(piece.start),
-        seconds(piece.end)
+        seconds((piece.start - seek_offset).max(0.0)),
+        seconds((piece.end - seek_offset).max(0.0))
     );
     for factor in atempo_factors(piece.speed) {
         filter.push_str(&format!(",atempo={:.6}", factor));
@@ -1468,12 +1716,13 @@ fn export_size_capped(
     control: &ExportControl,
 ) -> Result<u64, String> {
     let target_bytes = target_size_bytes(request.settings.max_megabytes);
-    let minimum_target_bytes = (target_bytes as f64 * 0.97).round() as u64;
+    let minimum_target_bytes = (target_bytes as f64 * 0.94).round() as u64;
     let max_quality_kbps = request.settings.quality_target_kbps.clamp(500, 50_000);
     let mut low = 250_u32;
     let mut high = max_quality_kbps.max(low);
-    let mut next_kbps =
+    let base_kbps =
         calculate_video_bitrate(request.settings.max_megabytes, duration, audio_kbps, high);
+    let mut next_kbps = ((base_kbps as f64 * 1.03).round() as u32).clamp(low, high);
     let mut best_under: Option<ExportAttemptResult> = None;
     let mut smallest_over: Option<ExportAttemptResult> = None;
     let mut last_error: Option<String> = None;
@@ -1613,20 +1862,18 @@ fn build_export_args(
     };
     let has_audio_output = source_has_audio && !audio_kept.is_empty();
     let audio_edit_matches_video = ranges_equal(&video_kept, &audio_kept);
-    let mut args = vec![
-        "-hide_banner".to_string(),
-        "-y".to_string(),
-        "-i".to_string(),
-        request.input_path.clone(),
-    ];
+    let mut args = vec!["-hide_banner".to_string(), "-y".to_string()];
 
     if request.cuts.is_empty()
         && request.speed_ranges.is_empty()
         && (!has_audio_output || audio_edit_matches_video)
     {
+        if request.start > 0.000_5 {
+            args.extend(["-ss".to_string(), seconds(request.start)]);
+        }
         args.extend([
-            "-ss".to_string(),
-            seconds(request.start),
+            "-i".to_string(),
+            request.input_path.clone(),
             "-t".to_string(),
             seconds(duration),
         ]);
@@ -1654,8 +1901,30 @@ fn build_export_args(
             args.push("-an".to_string());
         }
     } else {
-        let (filter_complex, has_audio) =
-            build_cut_filter(request, crop, source_width, source_height, source_has_audio);
+        let earliest_video = video_kept.first().map(|(start, _)| *start);
+        let earliest_audio = if has_audio_output {
+            audio_kept.first().map(|(start, _)| *start)
+        } else {
+            None
+        };
+        let seek_offset = seek_seconds(match (earliest_video, earliest_audio) {
+            (Some(video_start), Some(audio_start)) => video_start.min(audio_start),
+            (Some(video_start), None) => video_start,
+            (None, Some(audio_start)) => audio_start,
+            (None, None) => 0.0,
+        });
+        if seek_offset > 0.000_5 {
+            args.extend(["-ss".to_string(), seconds(seek_offset)]);
+        }
+        args.extend(["-i".to_string(), request.input_path.clone()]);
+        let (filter_complex, has_audio) = build_cut_filter(
+            request,
+            crop,
+            source_width,
+            source_height,
+            source_has_audio,
+            seek_offset,
+        );
         args.extend(["-filter_complex".to_string(), filter_complex]);
         if has_audio {
             args.extend([
@@ -1814,6 +2083,16 @@ fn start_recording(
 }
 
 fn spawn_recording(request: RecordingRequest, app: &tauri::AppHandle) -> Result<ActiveRecording, String> {
+    let mut active = start_capture(&request)?;
+    let width = make_even(request.width).max(2);
+    let height = make_even(request.height).max(2);
+    active.overlay_child =
+        start_recording_overlay(app, std::process::id(), request.x, request.y, width, height).ok();
+    Ok(active)
+}
+
+/// Starts the screen recorder and the system-audio capture that goes with it.
+fn start_capture(request: &RecordingRequest) -> Result<ActiveRecording, String> {
     let path = media_root()?.join(format!("recording-{}.mp4", timestamp()));
     let width = make_even(request.width).max(2);
     let height = make_even(request.height).max(2);
@@ -1823,7 +2102,10 @@ fn spawn_recording(request: RecordingRequest, app: &tauri::AppHandle) -> Result<
         "0.1".to_string(),
         "-y".to_string(),
     ];
-    args.extend(recording_input_args(&request, width, height)?);
+    args.extend(recording_input_args(request, width, height)?);
+
+    let fps = request.settings.frame_rate.clamp(5, 60);
+    let gop = fps.saturating_mul(2).to_string();
 
     args.push("-an".to_string());
 
@@ -1838,14 +2120,14 @@ fn spawn_recording(request: RecordingRequest, app: &tauri::AppHandle) -> Result<
         "yuv420p".to_string(),
         "-tune".to_string(),
         "zerolatency".to_string(),
-        "-movflags".to_string(),
-        "+faststart".to_string(),
+        "-g".to_string(),
+        gop,
         path.to_string_lossy().to_string(),
     ]);
 
     // Make audio readiness part of recording startup. This both guarantees that
-    // every master has audio and gives muxing a measured lead to trim.
-    let audio = start_loopback_recording()
+    // every master has audio and gives muxing/live encoding a measured lead to trim.
+    let mut audio = start_loopback_recording(&request.settings.ffmpeg_path)
         .map_err(|error| format!("Could not start system audio capture: {}", error))?;
     let mut command = hidden_command(&request.settings.ffmpeg_path);
     let mut child = match command
@@ -1856,7 +2138,9 @@ fn spawn_recording(request: RecordingRequest, app: &tauri::AppHandle) -> Result<
     {
         Ok(child) => child,
         Err(error) => {
-            let _ = stop_loopback_recording(Some(audio));
+            if let Ok(Some(audio_out)) = stop_loopback_recording(Some(audio)) {
+                let _ = fs::remove_file(audio_out.path());
+            }
             return Err(format!("Could not start FFmpeg: {}", error));
         }
     };
@@ -1865,6 +2149,31 @@ fn spawn_recording(request: RecordingRequest, app: &tauri::AppHandle) -> Result<
         .checked_duration_since(audio.started_at)
         .unwrap_or_default()
         .as_secs_f64();
+    // The live audio encoder is told where the video starts as soon as the
+    // recorder's log shows when its first frame arrived.
+    #[cfg(windows)]
+    let on_first_frame = {
+        let sender = audio.lead_sender.take();
+        let audio_started_at = audio.started_at;
+        move |first_frame_at: Option<Instant>| {
+            if let Some(sender) = sender {
+                let _ = sender.send(audio_lead_from_first_frame(
+                    first_frame_at,
+                    audio_started_at,
+                    audio_lead_seconds,
+                ));
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    let on_first_frame = |_: Option<Instant>| {};
+    let log = match child.stderr.take() {
+        Some(stderr) => Some(watch_recording_log(stderr, on_first_frame)),
+        None => {
+            on_first_frame(None);
+            None
+        }
+    };
     let audio = Some(audio);
 
     thread::sleep(Duration::from_millis(250));
@@ -1873,21 +2182,19 @@ fn spawn_recording(request: RecordingRequest, app: &tauri::AppHandle) -> Result<
         .map_err(|error| error.to_string())?
         .is_some()
     {
-        let _ = stop_loopback_recording(audio);
-        let mut stderr = String::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            let _ = pipe.read_to_string(&mut stderr);
+        if let Ok(Some(audio_out)) = stop_loopback_recording(audio) {
+            let _ = fs::remove_file(audio_out.path());
         }
+        let stderr = log.map(RecordingLog::finish).unwrap_or_default().text;
         return Err(format!("Recording failed to start: {}", stderr.trim()));
     }
 
-    let overlay_child =
-        start_recording_overlay(app, std::process::id(), request.x, request.y, width, height).ok();
     Ok(ActiveRecording {
         child,
-        overlay_child,
+        overlay_child: None,
         audio,
         audio_lead_seconds,
+        log,
         path,
     })
 }
@@ -2221,21 +2528,37 @@ fn macos_capture_screens() -> Result<Vec<MacCaptureScreen>, String> {
 }
 
 #[tauri::command]
-fn stop_recording(settings: AppSettings, state: State<'_, AppState>) -> Result<VideoInfo, String> {
-    let mut guard = state
-        .recording
-        .lock()
-        .map_err(|_| "Recording lock failed.".to_string())?;
-    let Some(mut recording) = guard.take() else {
-        return Err("No recording is running.".to_string());
+async fn stop_recording(
+    settings: AppSettings,
+    state: State<'_, AppState>,
+) -> Result<VideoInfo, String> {
+    let recording = {
+        let mut guard = state
+            .recording
+            .lock()
+            .map_err(|_| "Recording lock failed.".to_string())?;
+        let Some(recording) = guard.take() else {
+            return Err("No recording is running.".to_string());
+        };
+        recording
     };
+    tauri::async_runtime::spawn_blocking(move || stop_recording_sync(recording, settings))
+        .await
+        .map_err(|error| format!("Stop recording worker failed: {error}"))?
+}
 
+fn stop_recording_sync(
+    mut recording: ActiveRecording,
+    settings: AppSettings,
+) -> Result<VideoInfo, String> {
     stop_recording_overlay(&mut recording.overlay_child);
     #[cfg(target_os = "macos")]
     let audio_host_started_at = recording
         .audio
         .as_ref()
         .map(|audio| host_time_seconds() - audio.started_at.elapsed().as_secs_f64());
+    // Audio keeps capturing until FFmpeg has written its last frame, so the
+    // audio is never shorter than the video and `-shortest` cannot cut frames.
     let mut stop_signal_error = None;
     if let Some(stdin) = recording.child.stdin.as_mut() {
         if let Err(error) = stdin.write_all(b"q\n") {
@@ -2244,30 +2567,35 @@ fn stop_recording(settings: AppSettings, state: State<'_, AppState>) -> Result<V
             }
         }
     }
-    let output = recording.child.wait_with_output();
+    let exit = recording.child.wait();
+    // Reading the log to its end also hands the audio its start position if a
+    // very short recording has not done so yet, so do it before audio stops.
+    let log = match (&exit, recording.log.take()) {
+        (Ok(_), Some(log)) => log.finish(),
+        _ => RecordingLogOutput::default(),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let audio_started_at = recording.audio.as_ref().map(|audio| audio.started_at);
     let audio_result = stop_loopback_recording(recording.audio.take());
 
-    let output = match output {
-        Ok(output) => output,
+    let status = match exit {
+        Ok(status) => status,
         Err(error) => {
-            if let Ok(Some(audio_path)) = audio_result {
-                let _ = fs::remove_file(audio_path);
+            if let Ok(Some(audio)) = audio_result {
+                let _ = fs::remove_file(audio.path());
             }
             return Err(error.to_string());
         }
     };
-    if !output.status.success() {
-        if let Ok(Some(audio_path)) = audio_result {
-            let _ = fs::remove_file(audio_path);
+    if !status.success() {
+        if let Ok(Some(audio)) = audio_result {
+            let _ = fs::remove_file(audio.path());
         }
-        return Err(format!(
-            "Recording failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
+        return Err(format!("Recording failed: {}", log.text));
     }
     if let Some(error) = stop_signal_error {
-        if let Ok(Some(audio_path)) = audio_result {
-            let _ = fs::remove_file(audio_path);
+        if let Ok(Some(audio)) = audio_result {
+            let _ = fs::remove_file(audio.path());
         }
         return Err(error);
     }
@@ -2276,16 +2604,19 @@ fn stop_recording(settings: AppSettings, state: State<'_, AppState>) -> Result<V
     // lead from the first frame instead of from process start.
     #[cfg(target_os = "macos")]
     let audio_lead_seconds = audio_host_started_at
-        .zip(avfoundation_start_seconds(&String::from_utf8_lossy(&output.stderr)))
+        .zip(avfoundation_start_seconds(&log.text))
         .map(|(audio_start, video_start)| (video_start - audio_start).max(0.0))
         .unwrap_or(recording.audio_lead_seconds);
+    // The same value the live audio encoder was given while recording.
     #[cfg(not(target_os = "macos"))]
-    let audio_lead_seconds = recording.audio_lead_seconds;
-    if let Some(audio_path) = audio_result? {
+    let audio_lead_seconds = audio_started_at.map_or(recording.audio_lead_seconds, |started_at| {
+        audio_lead_from_first_frame(log.first_frame_at, started_at, recording.audio_lead_seconds)
+    });
+    if let Some(audio) = audio_result? {
         mux_recording_audio(
             &settings.ffmpeg_path,
             &recording.path,
-            &audio_path,
+            &audio,
             audio_lead_seconds,
         )?;
     }
@@ -2311,8 +2642,8 @@ fn reset_recording(
             let _ = stdin.write_all(b"q\n");
         }
         let _ = recording.child.wait();
-        if let Ok(Some(audio_path)) = stop_loopback_recording(recording.audio.take()) {
-            let _ = fs::remove_file(audio_path);
+        if let Ok(Some(audio)) = stop_loopback_recording(recording.audio.take()) {
+            let _ = fs::remove_file(audio.path());
         }
         let _ = fs::remove_file(path);
     }
@@ -2405,7 +2736,7 @@ fn probe_video_file_with_control(
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,avg_frame_rate,r_frame_rate:format=duration",
+            "stream=width,height,avg_frame_rate,r_frame_rate,codec_name,pix_fmt:format=duration",
             "-of",
             "default=noprint_wrappers=1",
             &media_path.to_string_lossy(),
@@ -2421,6 +2752,8 @@ fn probe_video_file_with_control(
     let mut duration_seconds = 0.0;
     let mut avg_frame_rate: Option<f64> = None;
     let mut r_frame_rate: Option<f64> = None;
+    let mut codec_name = String::new();
+    let mut pix_fmt = String::new();
     for line in text.lines() {
         if let Some(value) = line.strip_prefix("width=") {
             width = value.parse().unwrap_or(0);
@@ -2432,12 +2765,25 @@ fn probe_video_file_with_control(
             avg_frame_rate = parse_frame_rate(value);
         } else if let Some(value) = line.strip_prefix("r_frame_rate=") {
             r_frame_rate = parse_frame_rate(value);
+        } else if let Some(value) = line.strip_prefix("codec_name=") {
+            codec_name = value.to_string();
+        } else if let Some(value) = line.strip_prefix("pix_fmt=") {
+            pix_fmt = value.to_string();
         }
     }
 
     if width == 0 || height == 0 || duration_seconds <= 0.0 {
         return Ok(None);
     }
+
+    let extension = media_path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let browser_safe = (extension == "mp4" || extension == "m4v")
+        && codec_name == "h264"
+        && pix_fmt == "yuv420p";
 
     Ok(Some(VideoInfo {
         id: Uuid::new_v4().to_string(),
@@ -2447,6 +2793,7 @@ fn probe_video_file_with_control(
         height,
         duration_seconds,
         frame_rate: avg_frame_rate.or(r_frame_rate),
+        browser_safe,
     }))
 }
 
@@ -2545,6 +2892,51 @@ fn preview_root() -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// What an earlier run left in the preview cache. Listed once, up front, so
+/// that deleting it later cannot touch anything this run creates.
+fn stale_preview_entries(dir: &Path) -> Vec<PathBuf> {
+    let list = |folder: &Path| -> Vec<PathBuf> {
+        fs::read_dir(folder)
+            .map(|entries| entries.filter_map(Result::ok).map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    };
+    let mut stale = Vec::new();
+    for path in list(dir) {
+        // Exact frames from every run share one folder, so only the frames
+        // already in it are stale, not the folder.
+        if path.is_dir() && path.file_name().is_some_and(|name| name == "exact") {
+            stale.extend(list(&path));
+        } else {
+            stale.push(path);
+        }
+    }
+    stale
+}
+
+fn remove_preview_entries(entries: &[PathBuf]) {
+    for path in entries {
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(path);
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(test)]
+fn prune_preview_cache_dir(dir: &Path) {
+    remove_preview_entries(&stale_preview_entries(dir));
+}
+
+/// Clears the previous runs' thumbnails, proxies and exact frames in the
+/// background. Recordings in the media folder are never touched.
+fn prune_preview_cache() {
+    if let Ok(dir) = preview_root() {
+        let stale = stale_preview_entries(&dir);
+        thread::spawn(move || remove_preview_entries(&stale));
+    }
+}
+
 fn ensure_parent(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -2610,8 +3002,37 @@ fn resolve_program(program: &str) -> PathBuf {
     PathBuf::from(program)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-fn start_loopback_recording() -> Result<LoopbackRecording, String> {
+#[cfg(windows)]
+fn start_loopback_recording(ffmpeg_path: &str) -> Result<LoopbackRecording, String> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+    let ffmpeg_path = ffmpeg_path.to_string();
+    let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+    let (lead_sender, lead_receiver) = mpsc::sync_channel(1);
+    let thread = thread::spawn(move || {
+        capture_loopback_to_audio(worker_stop, ffmpeg_path, lead_receiver, ready_sender)
+    });
+    match ready_receiver.recv_timeout(Duration::from_secs(3)) {
+        Ok(Ok(started_at)) => Ok(LoopbackRecording {
+            stop,
+            lead_sender: Some(lead_sender),
+            thread,
+            started_at,
+        }),
+        Ok(Err(error)) => {
+            let _ = thread.join();
+            Err(error)
+        }
+        Err(_) => {
+            stop.store(true, Ordering::SeqCst);
+            let _ = thread.join();
+            Err("Timed out while starting system audio capture.".to_string())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn start_loopback_recording(_ffmpeg_path: &str) -> Result<LoopbackRecording, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop);
     let path = std::env::temp_dir().join(format!("quickclipper-audio-{}.wav", timestamp()));
@@ -2636,17 +3057,19 @@ fn start_loopback_recording() -> Result<LoopbackRecording, String> {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn start_loopback_recording() -> Result<LoopbackRecording, String> {
+fn start_loopback_recording(_ffmpeg_path: &str) -> Result<LoopbackRecording, String> {
     Err("System audio capture is only available on Windows and macOS.".to_string())
 }
 
 fn stop_loopback_recording(
     recording: Option<LoopbackRecording>,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<LoopbackAudio>, String> {
     let Some(recording) = recording else {
         return Ok(None);
     };
     recording.stop.store(true, Ordering::SeqCst);
+    #[cfg(windows)]
+    drop(recording.lead_sender);
     recording
         .thread
         .join()
@@ -2654,11 +3077,364 @@ fn stop_loopback_recording(
 }
 
 #[cfg(windows)]
-fn capture_loopback_to_wav(
+fn wasapi_pcm_format(
+    format: &windows::Win32::Media::Audio::WAVEFORMATEX,
+    format_bytes: &[u8],
+) -> Option<&'static str> {
+    const WAVE_FORMAT_PCM: u16 = 1;
+    const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+    const SUBTYPE_PCM: [u8; 16] = [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b,
+        0x71,
+    ];
+    const SUBTYPE_IEEE_FLOAT: [u8; 16] = [
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b,
+        0x71,
+    ];
+
+    let bits = format.wBitsPerSample;
+    match format.wFormatTag {
+        WAVE_FORMAT_IEEE_FLOAT if bits == 32 => Some("f32le"),
+        WAVE_FORMAT_PCM => match bits {
+            16 => Some("s16le"),
+            24 => Some("s24le"),
+            32 => Some("s32le"),
+            _ => None,
+        },
+        WAVE_FORMAT_EXTENSIBLE if format_bytes.len() >= 40 => {
+            let subtype = &format_bytes[24..40];
+            if subtype == SUBTYPE_IEEE_FLOAT && bits == 32 {
+                Some("f32le")
+            } else if subtype == SUBTYPE_PCM {
+                match bits {
+                    16 => Some("s16le"),
+                    24 => Some("s24le"),
+                    32 => Some("s32le"),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// How many recent packets (10 ms each) the playout delay is judged from.
+#[cfg(windows)]
+const PLAYOUT_DELAY_PACKETS: usize = 100;
+
+/// Drivers that report more than this are not trusted with the difference.
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_PLAYOUT_DELAY_SECONDS: f64 = 0.15;
+
+/// How long after it is captured the system's audio is actually played: the
+/// median of what recent packets reported, so one late packet cannot skew it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn typical_playout_delay(delays: &std::collections::VecDeque<f64>) -> f64 {
+    let mut sorted: Vec<f64> = delays.iter().copied().filter(|delay| delay.is_finite()).collect();
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    sorted.sort_by(f64::total_cmp);
+    sorted[sorted.len() / 2].clamp(0.0, MAX_PLAYOUT_DELAY_SECONDS)
+}
+
+/// The system performance counter in 100 ns units, the clock WASAPI stamps
+/// captured packets with.
+#[cfg(windows)]
+fn performance_counter_100ns() -> Option<i64> {
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let mut counter = 0i64;
+    let mut frequency = 0i64;
+    unsafe {
+        QueryPerformanceCounter(&mut counter).ok()?;
+        QueryPerformanceFrequency(&mut frequency).ok()?;
+    }
+    (frequency > 0).then(|| (counter as i128 * 10_000_000 / frequency as i128) as i64)
+}
+
+/// The most audio held while waiting to learn where the video starts: a few
+/// minutes of it. The wait is normally well under a second.
+#[cfg(windows)]
+const MAX_HELD_AUDIO_BYTES: usize = 64 * 1024 * 1024;
+
+/// Where captured PCM goes on Windows: into an FFmpeg process that encodes it
+/// to AAC while recording, so stopping only has to stream-copy the result, or,
+/// when that process cannot start, into a WAV that is encoded at stop.
+#[cfg(windows)]
+enum LiveAudioSink {
+    LiveAac {
+        child: Child,
+        sender: mpsc::Sender<Vec<u8>>,
+        /// Feeds the encoder. Capture never waits on the encoder's pipe, so a
+        /// busy machine cannot make the capture buffer overflow.
+        writer: thread::JoinHandle<bool>,
+        path: PathBuf,
+        /// PCM held back until the video's start is known.
+        pending: Option<Vec<u8>>,
+        /// The recorder produced no frame for minutes, so the audio was given
+        /// up rather than held in memory without limit.
+        abandoned: bool,
+        drop_bytes_remaining: usize,
+        bytes_sent: u64,
+    },
+    Wav {
+        file: fs::File,
+        path: PathBuf,
+        data_bytes: u32,
+        playout_delay_seconds: f64,
+    },
+}
+
+#[cfg(windows)]
+impl LiveAudioSink {
+    /// Called before capture starts, so starting the encoder cannot stall it.
+    fn open(
+        ffmpeg_path: &str,
+        pcm_format: Option<&str>,
+        sample_rate: u32,
+        channels: u16,
+        format_bytes: &[u8],
+    ) -> Result<Self, String> {
+        if let Some(sink) = pcm_format
+            .and_then(|format| Self::open_live_aac(ffmpeg_path, format, sample_rate, channels))
+        {
+            return Ok(sink);
+        }
+        let path = std::env::temp_dir().join(format!("quickclipper-audio-{}.wav", timestamp()));
+        let mut file = fs::File::create(&path).map_err(|error| error.to_string())?;
+        write_wave_header(&mut file, format_bytes, 0)?;
+        Ok(Self::Wav {
+            file,
+            path,
+            data_bytes: 0,
+            playout_delay_seconds: 0.0,
+        })
+    }
+
+    fn open_live_aac(
+        ffmpeg_path: &str,
+        pcm_format: &str,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Option<Self> {
+        let path = std::env::temp_dir().join(format!("quickclipper-audio-{}.m4a", timestamp()));
+        let mut child = hidden_command(ffmpeg_path)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                pcm_format,
+                "-ar",
+                &sample_rate.to_string(),
+                "-ac",
+                &channels.to_string(),
+                "-i",
+                "pipe:0",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "320k",
+                &path.to_string_lossy(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&path);
+            return None;
+        };
+        let (sender, receiver) = mpsc::channel::<Vec<u8>>();
+        let writer = thread::spawn(move || {
+            let mut delivered = true;
+            for chunk in receiver {
+                // Keep draining after a failure so capture is never blocked.
+                if delivered && stdin.write_all(&chunk).is_err() {
+                    delivered = false;
+                }
+            }
+            delivered
+        });
+        Some(Self::LiveAac {
+            child,
+            sender,
+            writer,
+            path,
+            pending: Some(Vec::new()),
+            abandoned: false,
+            drop_bytes_remaining: 0,
+            bytes_sent: 0,
+        })
+    }
+
+    /// The audio capture started `lead_seconds` before the video, and what it
+    /// captures is played `playout_delay_seconds` later. The encoder gets the
+    /// audio that was heard from the video's start on; a WAV is trimmed the
+    /// same way when it is muxed.
+    fn set_video_start(
+        &mut self,
+        lead_seconds: f64,
+        playout_delay_seconds: f64,
+        sample_rate: u32,
+        frame_bytes: usize,
+    ) {
+        let (pending, drop_bytes_remaining) = match self {
+            Self::Wav {
+                playout_delay_seconds: stored,
+                ..
+            } => {
+                *stored = playout_delay_seconds;
+                return;
+            }
+            Self::LiveAac {
+                abandoned: true, ..
+            } => return,
+            Self::LiveAac {
+                pending,
+                drop_bytes_remaining,
+                ..
+            } => (pending, drop_bytes_remaining),
+        };
+        let Some(held) = pending.take() else {
+            return;
+        };
+        let skip_seconds = lead_seconds.max(0.0) - playout_delay_seconds;
+        let frames = (skip_seconds.abs() * sample_rate as f64).round() as usize;
+        if skip_seconds >= 0.0 {
+            *drop_bytes_remaining = frames.saturating_mul(frame_bytes);
+        } else {
+            // The video started before this audio was heard: begin with silence.
+            let _ = self.write_bytes(&vec![0u8; frames.saturating_mul(frame_bytes)]);
+        }
+        let _ = self.write_bytes(&held);
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::LiveAac {
+                sender,
+                pending,
+                abandoned,
+                drop_bytes_remaining,
+                bytes_sent,
+                ..
+            } => {
+                if let Some(held) = pending {
+                    if held.len() + bytes.len() > MAX_HELD_AUDIO_BYTES {
+                        *abandoned = true;
+                        *held = Vec::new();
+                    }
+                    if !*abandoned {
+                        held.extend_from_slice(bytes);
+                    }
+                    return Ok(());
+                }
+                if *drop_bytes_remaining >= bytes.len() {
+                    *drop_bytes_remaining -= bytes.len();
+                    return Ok(());
+                }
+                let kept = &bytes[*drop_bytes_remaining..];
+                *drop_bytes_remaining = 0;
+                // A dead encoder is reported by finish(); the video is still good.
+                let _ = sender.send(kept.to_vec());
+                *bytes_sent = bytes_sent.saturating_add(kept.len() as u64);
+                Ok(())
+            }
+            Self::Wav {
+                file, data_bytes, ..
+            } => {
+                file.write_all(bytes).map_err(|error| error.to_string())?;
+                *data_bytes = data_bytes.saturating_add(bytes.len() as u32);
+                Ok(())
+            }
+        }
+    }
+
+    fn write_silence(
+        &mut self,
+        frame_bytes: usize,
+        mut frames: u64,
+        sample_rate: u64,
+    ) -> Result<(), String> {
+        if frames == 0 || frame_bytes == 0 {
+            return Ok(());
+        }
+        let max_chunk_frames = (sample_rate / 10).max(1);
+        let zeros = vec![0u8; max_chunk_frames as usize * frame_bytes];
+        while frames > 0 {
+            let chunk_frames = frames.min(max_chunk_frames);
+            let bytes = chunk_frames as usize * frame_bytes;
+            self.write_bytes(&zeros[..bytes])?;
+            frames -= chunk_frames;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Option<LoopbackAudio>, String> {
+        match self {
+            Self::LiveAac {
+                mut child,
+                sender,
+                writer,
+                path,
+                pending,
+                bytes_sent,
+                ..
+            } => {
+                // Closing the channel ends the writer, which closes the
+                // encoder's input so it can finish the file.
+                drop(sender);
+                let delivered = writer.join().unwrap_or(false);
+                let encoded = child.wait().is_ok_and(|status| status.success());
+                // Audio still held back never learned where the video starts.
+                let usable = pending.is_none()
+                    && delivered
+                    && encoded
+                    && bytes_sent > 0
+                    && fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0) > 64;
+                if usable {
+                    Ok(Some(LoopbackAudio::Aac(path)))
+                } else {
+                    let _ = fs::remove_file(&path);
+                    Ok(None)
+                }
+            }
+            Self::Wav {
+                mut file,
+                path,
+                data_bytes,
+                playout_delay_seconds,
+            } => {
+                finalize_wave_header(&mut file, data_bytes)?;
+                if data_bytes == 0 {
+                    let _ = fs::remove_file(&path);
+                    Ok(None)
+                } else {
+                    Ok(Some(LoopbackAudio::Wav(path, playout_delay_seconds)))
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn capture_loopback_to_audio(
     stop: Arc<AtomicBool>,
-    path: PathBuf,
+    ffmpeg_path: String,
+    lead_receiver: mpsc::Receiver<f64>,
     ready_sender: mpsc::SyncSender<Result<Instant, String>>,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<LoopbackAudio>, String> {
     use std::{ptr::null_mut, slice};
     use windows::Win32::{
         Media::Audio::{
@@ -2681,7 +3457,7 @@ fn capture_loopback_to_wav(
         CoInitializeEx(None, COINIT_MULTITHREADED)
             .ok()
             .map_err(|error| error.to_string())?;
-        let result = (|| -> Result<Option<PathBuf>, String> {
+        let result = (|| -> Result<Option<LoopbackAudio>, String> {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .map_err(|error| error.to_string())?;
@@ -2744,15 +3520,25 @@ fn capture_loopback_to_wav(
             let capture_client: IAudioCaptureClient = audio_client
                 .GetService()
                 .map_err(|error| error.to_string())?;
-            let mut file = fs::File::create(&path).map_err(|error| error.to_string())?;
             let format_bytes = slice::from_raw_parts(
                 mix_format.cast::<u8>(),
                 std::mem::size_of::<WAVEFORMATEX>() + format.cbSize as usize,
             )
             .to_vec();
-            write_wave_header(&mut file, &format_bytes, 0)?;
+            let pcm_format = wasapi_pcm_format(&format, &format_bytes);
+            let mut sink = LiveAudioSink::open(
+                &ffmpeg_path,
+                pcm_format,
+                format.nSamplesPerSec,
+                format.nChannels,
+                &format_bytes,
+            )?;
+            let mut lead_known = false;
+            let mut playout_delays: std::collections::VecDeque<f64> =
+                std::collections::VecDeque::with_capacity(PLAYOUT_DELAY_PACKETS);
 
             let start_instant = Instant::now();
+            let start_counter = performance_counter_100ns();
             audio_client.Start().map_err(|error| error.to_string())?;
             if let Some(sender) = ready_sender.take() {
                 let _ = sender.send(Ok(start_instant));
@@ -2764,9 +3550,20 @@ fn capture_loopback_to_wav(
             // Anchor the file timeline to the first packet instead of turning
             // that pre-existing device time into leading silence.
             let mut next_device_position: Option<u64> = None;
-            let mut data_bytes: u32 = 0;
 
             loop {
+                if !lead_known {
+                    if let Ok(lead_seconds) = lead_receiver.try_recv() {
+                        sink.set_video_start(
+                            lead_seconds,
+                            typical_playout_delay(&playout_delays),
+                            format.nSamplesPerSec,
+                            frame_bytes,
+                        );
+                        lead_known = true;
+                    }
+                }
+
                 // Top up silent keep-alive buffer if running
                 if let Some((ref render_cl, ref render_srv, buf_size)) = keepalive_render {
                     if let Ok(padding) = render_cl.GetCurrentPadding() {
@@ -2798,14 +3595,14 @@ fn capture_loopback_to_wav(
                     let mut frames = 0u32;
                     let mut flags = Default::default();
                     let mut device_position = 0_u64;
-                    let mut _qpc_position = 0_u64;
+                    let mut played_at_counter = 0_u64;
                     capture_client
                         .GetBuffer(
                             &mut data,
                             &mut frames,
                             &mut flags,
                             Some(&mut device_position),
-                            Some(&mut _qpc_position),
+                            Some(&mut played_at_counter),
                         )
                         .map_err(|error| error.to_string())?;
 
@@ -2819,31 +3616,36 @@ fn capture_loopback_to_wav(
                             timestamp_valid,
                         );
                     if gap_frames > 0 {
-                        write_silence_frames(
-                            &mut file,
-                            frame_bytes,
-                            gap_frames,
-                            sample_rate,
-                            &mut data_bytes,
-                        )?;
+                        sink.write_silence(frame_bytes, gap_frames, sample_rate)?;
                         total_frames_written = total_frames_written.saturating_add(gap_frames);
+                    }
+
+                    // Windows hands audio over before the device plays it and
+                    // stamps each packet with when that will be. Compare that
+                    // with where the packet lands in the captured audio.
+                    if let (true, Some(start_counter)) = (timestamp_valid, start_counter) {
+                        let played_after_start = (played_at_counter as i64 - start_counter) as f64
+                            / 10_000_000.0
+                            + overlap_frames as f64 / sample_rate as f64;
+                        let captured_after_start = total_frames_written as f64 / sample_rate as f64;
+                        if playout_delays.len() == PLAYOUT_DELAY_PACKETS {
+                            playout_delays.pop_front();
+                        }
+                        playout_delays.push_back(played_after_start - captured_after_start);
                     }
 
                     let writable_frames = frames as u64 - overlap_frames;
                     let bytes = writable_frames as usize * frame_bytes;
                     if bytes > 0 {
                         if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
-                            file.write_all(&vec![0u8; bytes])
-                                .map_err(|error| error.to_string())?;
+                            sink.write_bytes(&vec![0u8; bytes])?;
                         } else {
                             let byte_offset = overlap_frames as usize * frame_bytes;
-                            file.write_all(slice::from_raw_parts(
+                            sink.write_bytes(slice::from_raw_parts(
                                 data.cast::<u8>().add(byte_offset),
                                 bytes,
-                            ))
-                                .map_err(|error| error.to_string())?;
+                            ))?;
                         }
-                        data_bytes = data_bytes.saturating_add(bytes as u32);
                         total_frames_written = total_frames_written.saturating_add(writable_frames);
                     }
                     next_device_position = following_device_position;
@@ -2856,17 +3658,28 @@ fn capture_loopback_to_wav(
                 }
             }
 
+            // A recording stopped right after it started learns the video's
+            // start only now; without it the audio could not be placed.
+            if !lead_known {
+                if let Ok(lead_seconds) = lead_receiver.try_recv() {
+                    sink.set_video_start(
+                        lead_seconds,
+                        typical_playout_delay(&playout_delays),
+                        format.nSamplesPerSec,
+                        frame_bytes,
+                    );
+                }
+            }
+
             // All queued packets have been drained. Wall-clock padding is safe
             // only now, because no delayed packet can overlap the inserted tail.
             let final_elapsed = start_instant.elapsed().as_secs_f64();
             let final_expected = (final_elapsed * sample_rate as f64) as u64;
             if final_expected > total_frames_written {
-                write_silence_frames(
-                    &mut file,
+                sink.write_silence(
                     frame_bytes,
                     final_expected - total_frames_written,
                     sample_rate,
-                    &mut data_bytes,
                 )?;
             }
 
@@ -2874,14 +3687,8 @@ fn capture_loopback_to_wav(
             if let Some((render_cl, _, _)) = keepalive_render {
                 let _ = render_cl.Stop();
             }
-            finalize_wave_header(&mut file, data_bytes)?;
             CoTaskMemFree(Some(mix_format.cast()));
-            if data_bytes == 0 {
-                let _ = fs::remove_file(&path);
-                Ok(None)
-            } else {
-                Ok(Some(path))
-            }
+            sink.finish()
         })();
         if let Some(sender) = ready_sender.take() {
             let error = result
@@ -2905,7 +3712,7 @@ fn capture_loopback_to_wav(
     stop: Arc<AtomicBool>,
     path: PathBuf,
     ready_sender: mpsc::SyncSender<Result<Instant, String>>,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<LoopbackAudio>, String> {
     use screencapturekit::{cm::CMSampleBuffer, prelude::*};
 
     const SAMPLE_RATE: u32 = 48_000;
@@ -2915,7 +3722,7 @@ fn capture_loopback_to_wav(
     const JITTER_FRAMES: u64 = 96;
 
     let mut ready_sender = Some(ready_sender);
-    let result = (|| -> Result<Option<PathBuf>, String> {
+    let result = (|| -> Result<Option<LoopbackAudio>, String> {
         let content = SCShareableContent::get()
             .map_err(|error| screen_capture_permission_error(&error.to_string()))?;
         let display = content
@@ -3025,7 +3832,7 @@ fn capture_loopback_to_wav(
             let _ = fs::remove_file(&path);
             Ok(None)
         } else {
-            Ok(Some(path))
+            Ok(Some(LoopbackAudio::Wav(path, 0.0)))
         }
     })();
     if let Some(sender) = ready_sender.take() {
@@ -3119,6 +3926,7 @@ fn screen_capture_permission_error(detail: &str) -> String {
     )
 }
 
+#[cfg(target_os = "macos")]
 fn write_silence_frames(
     file: &mut fs::File,
     frame_bytes: usize,
@@ -3214,12 +4022,25 @@ fn finalize_wave_header(file: &mut fs::File, data_bytes: u32) -> Result<(), Stri
     Ok(())
 }
 
+fn replace_file(source: &Path, destination: &Path) -> Result<(), String> {
+    if destination.exists() {
+        let _ = fs::remove_file(destination);
+    }
+    if fs::rename(source, destination).is_ok() {
+        return Ok(());
+    }
+    fs::copy(source, destination).map_err(|error| error.to_string())?;
+    let _ = fs::remove_file(source);
+    Ok(())
+}
+
 fn mux_recording_audio(
     ffmpeg_path: &str,
     video_path: &Path,
-    audio_path: &Path,
+    audio: &LoopbackAudio,
     audio_lead_seconds: f64,
 ) -> Result<(), String> {
+    let audio_path = audio.path();
     if fs::metadata(audio_path)
         .map(|metadata| metadata.len())
         .unwrap_or(0)
@@ -3235,35 +4056,60 @@ fn mux_recording_audio(
         "-i".to_string(),
         video_path.to_string_lossy().to_string(),
     ];
-    if audio_lead_seconds > 0.000_5 {
-        args.extend(["-ss".to_string(), seconds(audio_lead_seconds)]);
+    match audio {
+        LoopbackAudio::Aac(_) => {
+            // Audio was already lead-trimmed and encoded to 320k AAC while recording.
+            args.extend([
+                "-i".to_string(),
+                audio_path.to_string_lossy().to_string(),
+                "-map".to_string(),
+                "0:v:0".to_string(),
+                "-map".to_string(),
+                "1:a:0".to_string(),
+                "-c:v".to_string(),
+                "copy".to_string(),
+                "-c:a".to_string(),
+                "copy".to_string(),
+                "-shortest".to_string(),
+                "-avoid_negative_ts".to_string(),
+                "make_zero".to_string(),
+                "-movflags".to_string(),
+                "+faststart".to_string(),
+                muxed.to_string_lossy().to_string(),
+            ]);
+        }
+        LoopbackAudio::Wav(_, playout_delay_seconds) => {
+            let skip_seconds = audio_lead_seconds - playout_delay_seconds;
+            if skip_seconds > 0.000_5 {
+                args.extend(["-ss".to_string(), seconds(skip_seconds)]);
+            }
+            args.extend([
+                "-i".to_string(),
+                audio_path.to_string_lossy().to_string(),
+                "-map".to_string(),
+                "0:v:0".to_string(),
+                "-map".to_string(),
+                "1:a:0".to_string(),
+                "-c:v".to_string(),
+                "copy".to_string(),
+                "-c:a".to_string(),
+                "aac".to_string(),
+                "-b:a".to_string(),
+                "320k".to_string(),
+                "-af".to_string(),
+                "apad".to_string(),
+                "-shortest".to_string(),
+                "-avoid_negative_ts".to_string(),
+                "make_zero".to_string(),
+                "-movflags".to_string(),
+                "+faststart".to_string(),
+                muxed.to_string_lossy().to_string(),
+            ]);
+        }
     }
-    args.extend([
-        "-i".to_string(),
-        audio_path.to_string_lossy().to_string(),
-        "-map".to_string(),
-        "0:v:0".to_string(),
-        "-map".to_string(),
-        "1:a:0".to_string(),
-        "-c:v".to_string(),
-        "copy".to_string(),
-        "-c:a".to_string(),
-        "aac".to_string(),
-        "-b:a".to_string(),
-        "320k".to_string(),
-        "-af".to_string(),
-        "apad".to_string(),
-        "-shortest".to_string(),
-        "-avoid_negative_ts".to_string(),
-        "make_zero".to_string(),
-        "-movflags".to_string(),
-        "+faststart".to_string(),
-        muxed.to_string_lossy().to_string(),
-    ]);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     run_command(ffmpeg_path, &refs, "Audio mux failed")?;
-    fs::copy(&muxed, video_path).map_err(|error| error.to_string())?;
-    let _ = fs::remove_file(muxed);
+    replace_file(&muxed, video_path)?;
     let _ = fs::remove_file(audio_path);
     Ok(())
 }
@@ -3475,7 +4321,9 @@ fn terminate_active_recording(recording: &mut ActiveRecording) {
     // the loopback capture thread running after the UI process has exited.
     let _ = recording.child.kill();
     let _ = recording.child.wait();
-    let _ = stop_loopback_recording(recording.audio.take());
+    if let Ok(Some(audio)) = stop_loopback_recording(recording.audio.take()) {
+        let _ = fs::remove_file(audio.path());
+    }
     let _ = fs::remove_file(&recording.path);
 }
 
@@ -3597,6 +4445,7 @@ fn build_cut_filter(
     source_width: u32,
     source_height: u32,
     source_has_audio: bool,
+    seek_offset: f64,
 ) -> (String, bool) {
     let video_kept = kept_segments(request.start, request.end, &request.cuts);
     let audio_kept = if request.settings.include_audio && source_has_audio {
@@ -3607,6 +4456,7 @@ fn build_cut_filter(
     let video_pieces = speed_pieces(&video_kept, &request.speed_ranges);
     let audio_pieces = speed_pieces(&audio_kept, &request.speed_ranges);
     let filters = build_filters(request, crop, source_width, source_height);
+    let target_fps = request.settings.frame_rate.clamp(5, 60);
     let has_audio = !audio_pieces.is_empty();
     let mut parts = Vec::new();
     for (index, piece) in video_pieces.iter().enumerate() {
@@ -3617,10 +4467,14 @@ fn build_cut_filter(
         };
         let mut video = format!(
             "[0:v]trim=start={}:end={},setpts={}",
-            seconds(piece.start),
-            seconds(piece.end),
+            seconds((piece.start - seek_offset).max(0.0)),
+            seconds((piece.end - seek_offset).max(0.0)),
             pts
         );
+        // Drop excess frames before scaling on sped-up pieces.
+        if piece.speed > 1.0 + 1e-6 {
+            video.push_str(&format!(",fps={target_fps}"));
+        }
         if !filters.is_empty() {
             video.push(',');
             video.push_str(&filters);
@@ -3643,7 +4497,7 @@ fn build_cut_filter(
         for (index, piece) in audio_pieces.iter().enumerate() {
             parts.push(format!(
                 "{}[a{}]",
-                audio_piece_filter(piece, request.settings.audio_gain_db),
+                audio_piece_filter(piece, request.settings.audio_gain_db, seek_offset),
                 index
             ));
         }
@@ -3919,6 +4773,12 @@ fn even_floor(value: u32) -> u32 {
 
 fn seconds(value: f64) -> String {
     format!("{:.3}", value.max(0.0))
+}
+
+/// An input seek position, floored to the millisecond FFmpeg is given, so trim
+/// times rebased onto it land on the same frames as trims from the file start.
+fn seek_seconds(value: f64) -> f64 {
+    (value.max(0.0) * 1000.0).floor() / 1000.0
 }
 
 fn millis(value: f64) -> u64 {
@@ -4198,6 +5058,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
             create_tray(app)?;
+            prune_preview_cache();
             // On macOS QuickClipper is a menu-bar app: no Dock icon, and it
             // keeps running (with its hotkeys) when its window is closed.
             // Accessory apps are also the only ones macOS lets draw the
@@ -4405,6 +5266,585 @@ mod tests {
         assert!(info.duration_seconds >= 0.9);
     }
 
+    /// Where each burst of sound in a recording starts. The threshold sits a
+    /// little under the loudest sample, so it works at any system volume.
+    #[cfg(windows)]
+    fn sound_onsets(path: &Path) -> Vec<f64> {
+        let run = |filter: &str| {
+            let output = Command::new(resolve_program("ffmpeg"))
+                .args(["-hide_banner", "-i"])
+                .arg(path)
+                .args(["-vn", "-af", filter, "-f", "null", "-"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&output.stderr).to_string()
+        };
+        let Some(loudest) = run("volumedetect")
+            .lines()
+            .filter_map(|line| line.split_once("max_volume: "))
+            .find_map(|(_, rest)| rest.split_whitespace().next()?.parse::<f64>().ok())
+        else {
+            return Vec::new();
+        };
+        run(&format!("silencedetect=noise={}dB:d=0.2", loudest - 8.0))
+            .lines()
+            .filter_map(|line| line.split_once("silence_end: "))
+            .filter_map(|(_, rest)| rest.split_whitespace().next()?.parse().ok())
+            .collect()
+    }
+
+    /// Plays a clip whose white flash and beep happen at the same instant,
+    /// records it through the real start/stop path, and returns how many
+    /// milliseconds after each flash its beep lands in the recording.
+    #[cfg(windows)]
+    fn recorded_sound_after_picture_ms(backend: CaptureBackend, width: u32, height: u32) -> Vec<f64> {
+        let folder = tempfile::tempdir().unwrap();
+        let stimulus = folder.path().join("stimulus.mp4");
+        run_command(
+            "ffmpeg",
+            &[
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=640x360:r=60,drawbox=enable='lt(mod(t,1),0.1)':color=white:t=fill",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc='0.2*sin(2*PI*1000*t)*lt(mod(t,1),0.1)':s=48000",
+                "-t",
+                "30",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                &stimulus.to_string_lossy(),
+            ],
+            "Could not build the sync stimulus",
+        )
+        .unwrap();
+        let display = desktop_duplication_displays().unwrap()[0];
+        let (x, y) = (display.left + 120, display.top + 120);
+        let mut player = Command::new(resolve_program("ffplay"))
+            .args(["-hide_banner", "-loglevel", "quiet", "-noborder", "-alwaysontop"])
+            .args(["-left", &x.to_string(), "-top", &y.to_string()])
+            .args(["-x", &width.to_string(), "-y", &height.to_string()])
+            .args(["-loop", "0"])
+            .arg(&stimulus)
+            // Keystrokes meant for other windows would pause or quit the player.
+            .env("SDL_WINDOW_NO_ACTIVATION_WHEN_SHOWN", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_secs(2));
+
+        let mut settings = AppSettings::default();
+        settings.ffmpeg_path =
+            std::env::var("QUICKCLIPPER_TEST_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string());
+        settings.frame_rate = 60;
+        settings.capture_backend = backend;
+        let request = RecordingRequest {
+            x,
+            y,
+            width,
+            height,
+            settings: settings.clone(),
+        };
+        let recording = start_capture(&request);
+        thread::sleep(Duration::from_secs(6));
+        let info = recording.and_then(|recording| stop_recording_sync(recording, settings));
+        let _ = player.kill();
+        let _ = player.wait();
+        let info = info.unwrap();
+
+        let analyse = |filter_flag: &str, filter: &str, skip: &str| {
+            Command::new(resolve_program("ffmpeg"))
+                .args(["-hide_banner", "-i", &info.path, skip, filter_flag, filter, "-f", "null", "-"])
+                .output()
+                .unwrap()
+        };
+        let levels = analyse(
+            "-vf",
+            "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-",
+            "-an",
+        );
+        let mut frames: Vec<(f64, f64)> = Vec::new();
+        let mut time = 0.0;
+        for line in String::from_utf8_lossy(&levels.stdout).lines() {
+            if let Some((_, value)) = line.split_once("pts_time:") {
+                time = value.trim().parse().unwrap();
+            } else if let Some((_, value)) = line.split_once("YAVG=") {
+                frames.push((time, value.trim().parse().unwrap()));
+            }
+        }
+        let beeps = sound_onsets(Path::new(&info.path));
+        // Before any check can fail, so the recording never stays behind.
+        let _ = fs::remove_file(&info.path);
+        let brightest = frames.iter().map(|frame| frame.1).fold(f64::MIN, f64::max);
+        let darkest = frames.iter().map(|frame| frame.1).fold(f64::MAX, f64::min);
+        assert!(brightest - darkest > 40.0, "the flashing clip was not on screen");
+        let threshold = (brightest + darkest) / 2.0;
+
+        // The end of the file also ends a silence; it is not a beep.
+        let usable_until = info.duration_seconds - 0.4;
+        frames
+            .windows(2)
+            .filter(|pair| pair[0].1 <= threshold && pair[1].1 > threshold)
+            .map(|pair| pair[1].0)
+            .filter(|flash| *flash < usable_until)
+            .filter_map(|flash| {
+                beeps
+                    .iter()
+                    .filter(|beep| **beep < usable_until + 0.2)
+                    .map(|beep| (beep - flash) * 1000.0)
+                    .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+            })
+            .collect()
+    }
+
+    #[cfg(windows)]
+    fn assert_sound_matches_picture(backend: CaptureBackend, width: u32, height: u32) {
+        let mut offsets = recorded_sound_after_picture_ms(backend, width, height);
+        println!("sound after picture, ms: {offsets:?}");
+        assert!(offsets.len() >= 3, "too few flashes recorded: {offsets:?}");
+        offsets.sort_by(f64::total_cmp);
+        let median = offsets[offsets.len() / 2];
+        // The player itself is only accurate to a couple of frames.
+        assert!(median.abs() < 60.0, "sound is {median} ms after the picture");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "plays a flashing, beeping clip with ffplay and records the live desktop"]
+    fn recorded_sound_lines_up_with_the_picture() {
+        assert_sound_matches_picture(CaptureBackend::DesktopDuplication, 640, 360);
+    }
+
+    /// A big region is slower to encode, which must not shift the sound.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "plays a flashing, beeping clip with ffplay and records the live desktop"]
+    fn recorded_sound_lines_up_with_the_picture_in_a_large_region() {
+        assert_sound_matches_picture(CaptureBackend::DesktopDuplication, 2240, 1260);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "plays a flashing, beeping clip with ffplay and records the live desktop"]
+    fn recorded_sound_lines_up_with_the_picture_with_gdi_capture() {
+        assert_sound_matches_picture(CaptureBackend::Gdi, 640, 360);
+    }
+
+    /// A small always-on-top square that never takes focus. It turns white on
+    /// "w" and black on anything else, and answers "ok" once it has repainted.
+    #[cfg(windows)]
+    const FLASH_SQUARE_SCRIPT: &str = r#"param([int]$X, [int]$Y, [int]$Size)
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
+using System.Windows.Forms;
+public class QuietForm : Form {
+  protected override bool ShowWithoutActivation { get { return true; } }
+  protected override CreateParams CreateParams { get { var p = base.CreateParams; p.ExStyle |= 0x08000000 | 0x00000008 | 0x00000020 | 0x00000080; return p; } }
+}
+'@
+$form = New-Object QuietForm
+$form.FormBorderStyle = 'None'; $form.StartPosition = 'Manual'; $form.TopMost = $true; $form.ShowInTaskbar = $false
+$form.BackColor = [System.Drawing.Color]::Black
+$form.Bounds = New-Object System.Drawing.Rectangle($X, $Y, $Size, $Size)
+$form.Show(); $form.Refresh()
+[Console]::Out.WriteLine('ready'); [Console]::Out.Flush()
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line -or $line -eq 'q') { break }
+  if ($line -eq 'w') { $form.BackColor = [System.Drawing.Color]::White } else { $form.BackColor = [System.Drawing.Color]::Black }
+  $form.Refresh()
+  [Console]::Out.WriteLine('ok'); [Console]::Out.Flush()
+}
+$form.Close()
+"#;
+
+    /// Unlike a media player, this emits its picture and its sound at instants
+    /// the test controls: a square turns white and, in the same moment, a tone
+    /// is handed to the system mixer with nothing queued ahead of it. Returns
+    /// how many milliseconds after each flash its tone lands in the recording.
+    #[cfg(windows)]
+    fn recorded_tone_after_flash_ms(backend: CaptureBackend, width: u32, height: u32) -> Vec<f64> {
+        use std::io::{BufRead, BufReader};
+        use windows::Win32::{
+            Media::Audio::{
+                eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
+                MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, WAVEFORMATEX,
+            },
+            System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED},
+        };
+
+        let display = desktop_duplication_displays().unwrap()[0];
+        let folder = tempfile::tempdir().unwrap();
+        let script = folder.path().join("flash-square.ps1");
+        fs::write(&script, FLASH_SQUARE_SCRIPT).unwrap();
+        let mut square = Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script)
+            .args([(display.left + 16).to_string(), (display.top + 16).to_string(), "96".to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut to_square = square.stdin.take().unwrap();
+        let mut from_square = BufReader::new(square.stdout.take().unwrap());
+        // PowerShell may print warnings of its own first.
+        let mut wait_for = move |expected: &str| loop {
+            let mut answer = String::new();
+            if from_square.read_line(&mut answer).unwrap() == 0 || answer.trim() == expected {
+                break;
+            }
+        };
+        wait_for("ready");
+        let mut paint = |colour: &str| {
+            to_square.write_all(colour.as_bytes()).unwrap();
+            to_square.write_all(b"\n").unwrap();
+            to_square.flush().unwrap();
+            wait_for("ok");
+        };
+
+        let (audio_client, render, sample_rate, channels) = unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).unwrap();
+            let audio_client: IAudioClient = device.Activate(CLSCTX_ALL, None).unwrap();
+            let mix_format = audio_client.GetMixFormat().unwrap();
+            let format = *mix_format;
+            let format_bytes = std::slice::from_raw_parts(
+                mix_format.cast::<u8>(),
+                std::mem::size_of::<WAVEFORMATEX>() + format.cbSize as usize,
+            );
+            assert_eq!(
+                wasapi_pcm_format(&format, format_bytes),
+                Some("f32le"),
+                "this test writes 32-bit float samples"
+            );
+            audio_client
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, mix_format, None)
+                .unwrap();
+            let render: IAudioRenderClient = audio_client.GetService().unwrap();
+            audio_client.Start().unwrap();
+            (audio_client, render, format.nSamplesPerSec, format.nChannels as usize)
+        };
+
+        let mut settings = AppSettings::default();
+        settings.ffmpeg_path =
+            std::env::var("QUICKCLIPPER_TEST_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string());
+        settings.frame_rate = 60;
+        settings.capture_backend = backend;
+        let request = RecordingRequest {
+            x: display.left,
+            y: display.top,
+            width,
+            height,
+            settings: settings.clone(),
+        };
+        let recording = start_capture(&request).unwrap();
+        thread::sleep(Duration::from_millis(2600));
+        let tone_frames = sample_rate / 16;
+        let mut queued_ahead = Vec::new();
+        let mut paint_ms = Vec::new();
+        for _ in 0..6 {
+            thread::sleep(Duration::from_millis(650));
+            unsafe {
+                queued_ahead.push(audio_client.GetCurrentPadding().unwrap());
+                let data = render.GetBuffer(tone_frames).unwrap().cast::<f32>();
+                for frame in 0..tone_frames as usize {
+                    let phase = frame as f32 * 1000.0 / sample_rate as f32;
+                    let sample = 0.25 * (phase * std::f32::consts::TAU).sin();
+                    for channel in 0..channels {
+                        data.add(frame * channels + channel).write(sample);
+                    }
+                }
+                render.ReleaseBuffer(tone_frames, 0).unwrap();
+            }
+            let sent = Instant::now();
+            paint("w");
+            paint_ms.push(sent.elapsed().as_secs_f64() * 1000.0);
+            thread::sleep(Duration::from_millis(150));
+            paint("b");
+        }
+        thread::sleep(Duration::from_millis(700));
+        let info = stop_recording_sync(recording, settings);
+        paint("q");
+        let _ = square.wait();
+        unsafe {
+            let _ = audio_client.Stop();
+        }
+        let info = info.unwrap();
+        println!("tone queued behind {queued_ahead:?} frames; square repainted within {paint_ms:.1?} ms");
+
+        let analyse = |filter_flag: &str, filter: &str, skip: &str| {
+            Command::new(resolve_program("ffmpeg"))
+                .args(["-hide_banner", "-i", &info.path, skip, filter_flag, filter, "-f", "null", "-"])
+                .output()
+                .unwrap()
+        };
+        let levels = analyse(
+            "-vf",
+            "crop=64:64:32:32,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-",
+            "-an",
+        );
+        let mut frames: Vec<(f64, f64)> = Vec::new();
+        let mut time = 0.0;
+        for line in String::from_utf8_lossy(&levels.stdout).lines() {
+            if let Some((_, value)) = line.split_once("pts_time:") {
+                time = value.trim().parse().unwrap();
+            } else if let Some((_, value)) = line.split_once("YAVG=") {
+                frames.push((time, value.trim().parse().unwrap()));
+            }
+        }
+        let tones = sound_onsets(Path::new(&info.path));
+        let _ = fs::remove_file(&info.path);
+        frames
+            .windows(2)
+            .filter(|pair| pair[0].1 <= 128.0 && pair[1].1 > 128.0)
+            .filter_map(|pair| {
+                tones
+                    .iter()
+                    .map(|tone| (tone - pair[1].0) * 1000.0)
+                    .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+            })
+            .filter(|offset| offset.abs() < 400.0)
+            .collect()
+    }
+
+    /// Where tones handed to the system mixer at known times after the audio
+    /// capture started land in the captured audio, as milliseconds late. The
+    /// capture places audio by when the device played it, which is some tens
+    /// of milliseconds after it was handed over.
+    #[cfg(windows)]
+    fn captured_tone_lateness_ms() -> Vec<f64> {
+        use windows::Win32::{
+            Media::Audio::{
+                eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
+                MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
+            },
+            System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED},
+        };
+        let (audio_client, render, sample_rate, channels) = unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).unwrap();
+            let audio_client: IAudioClient = device.Activate(CLSCTX_ALL, None).unwrap();
+            let mix_format = audio_client.GetMixFormat().unwrap();
+            let format = *mix_format;
+            audio_client
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, mix_format, None)
+                .unwrap();
+            let render: IAudioRenderClient = audio_client.GetService().unwrap();
+            audio_client.Start().unwrap();
+            (audio_client, render, format.nSamplesPerSec, format.nChannels as usize)
+        };
+        let mut recording = start_loopback_recording("ffmpeg").unwrap();
+        // Long enough for the capture to learn its playout delay.
+        thread::sleep(Duration::from_millis(2500));
+        recording.lead_sender.take().unwrap().send(0.0).unwrap();
+        let tone_frames = sample_rate / 16;
+        let mut written_at = Vec::new();
+        for _ in 0..6 {
+            thread::sleep(Duration::from_millis(600));
+            unsafe {
+                let data = render.GetBuffer(tone_frames).unwrap().cast::<f32>();
+                for frame in 0..tone_frames as usize {
+                    let phase = frame as f32 * 1000.0 / sample_rate as f32;
+                    let sample = 0.25 * (phase * std::f32::consts::TAU).sin();
+                    for channel in 0..channels {
+                        data.add(frame * channels + channel).write(sample);
+                    }
+                }
+                written_at.push(recording.started_at.elapsed().as_secs_f64());
+                render.ReleaseBuffer(tone_frames, 0).unwrap();
+            }
+        }
+        thread::sleep(Duration::from_millis(600));
+        let audio = stop_loopback_recording(Some(recording)).unwrap().unwrap();
+        unsafe {
+            let _ = audio_client.Stop();
+        }
+        let tones = sound_onsets(audio.path());
+        let _ = fs::remove_file(audio.path());
+        written_at
+            .iter()
+            .filter_map(|written| {
+                tones
+                    .iter()
+                    .map(|tone| (tone - written) * 1000.0)
+                    .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+            })
+            .filter(|late| late.abs() < 300.0)
+            .collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "plays short tones and records live system audio"]
+    fn captured_audio_is_placed_when_it_was_played() {
+        let mut late = captured_tone_lateness_ms();
+        println!("tone later than written, ms: {late:.1?}");
+        assert!(late.len() >= 4, "too few tones captured: {late:?}");
+        late.sort_by(f64::total_cmp);
+        let median = late[late.len() / 2];
+        // Never before it was written, and no later than a slow output device.
+        assert!((0.0..120.0).contains(&median), "tones are {median} ms late");
+        // Where the capture happened to start must not move the audio around.
+        let spread = late[late.len() - 1] - late[0];
+        assert!(spread < 25.0, "tones are placed {spread} ms apart");
+    }
+
+    #[cfg(windows)]
+    fn assert_tone_matches_flash(backend: CaptureBackend, width: u32, height: u32) {
+        let mut offsets = recorded_tone_after_flash_ms(backend, width, height);
+        println!("tone after flash, ms: {offsets:.1?}");
+        assert!(offsets.len() >= 4, "too few flashes recorded: {offsets:?}");
+        offsets.sort_by(f64::total_cmp);
+        let median = offsets[offsets.len() / 2];
+        // The square reaches the screen a frame or two after it is painted and
+        // the tone reaches the speakers a few tens of ms after it is written,
+        // so a faithful recording reads slightly positive.
+        assert!(median.abs() < 45.0, "the tone is {median} ms after the flash");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "flashes a small square, plays short tones and records the live desktop"]
+    fn recorded_tone_lines_up_with_a_flash() {
+        assert_tone_matches_flash(CaptureBackend::DesktopDuplication, 640, 360);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "flashes a small square, plays short tones and records the live desktop"]
+    fn recorded_tone_lines_up_with_a_flash_in_a_large_region() {
+        assert_tone_matches_flash(CaptureBackend::DesktopDuplication, 2240, 1260);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "flashes a small square, plays short tones and records the live desktop"]
+    fn recorded_tone_lines_up_with_a_flash_with_gdi_capture() {
+        assert_tone_matches_flash(CaptureBackend::Gdi, 640, 360);
+    }
+
+    /// Stopped before the recorder has printed enough progress to settle where
+    /// the video starts, the audio must still be placed and kept.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "records the live desktop and system audio"]
+    fn a_recording_stopped_right_away_keeps_its_audio() {
+        let display = desktop_duplication_displays().unwrap()[0];
+        let mut settings = AppSettings::default();
+        settings.ffmpeg_path =
+            std::env::var("QUICKCLIPPER_TEST_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string());
+        settings.frame_rate = 60;
+        let request = RecordingRequest {
+            x: display.left + 20,
+            y: display.top + 20,
+            width: 320,
+            height: 180,
+            settings: settings.clone(),
+        };
+        let recording = start_capture(&request).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        let info = stop_recording_sync(recording, settings).unwrap();
+        let streams = Command::new(resolve_program("ffprobe"))
+            .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"])
+            .arg(&info.path)
+            .output()
+            .unwrap();
+        let _ = fs::remove_file(&info.path);
+        let streams = String::from_utf8_lossy(&streams.stdout).to_string();
+        assert!(streams.contains("video") && streams.contains("audio"), "streams: {streams}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "records live system audio through WASAPI and FFmpeg"]
+    fn loopback_audio_is_encoded_while_recording_and_muxed_by_stream_copy() {
+        let probe = |path: &Path| {
+            let output = Command::new(resolve_program("ffprobe"))
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_name,nb_frames:format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1",
+                ])
+                .arg(path)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout).to_string()
+        };
+        let duration = |text: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("duration="))
+                .and_then(|value| value.trim().parse::<f64>().ok())
+                .unwrap()
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let video = folder.path().join("video.mp4");
+        run_command(
+            "ffmpeg",
+            &[
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x180:rate=30:duration=2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                &video.to_string_lossy(),
+            ],
+            "Video fixture failed",
+        )
+        .unwrap();
+
+        // As in spawn_recording: the audio runs first, then learns its lead.
+        let mut recording = start_loopback_recording("ffmpeg").unwrap();
+        thread::sleep(Duration::from_millis(150));
+        let lead = recording.started_at.elapsed().as_secs_f64();
+        recording.lead_sender.take().unwrap().send(lead).unwrap();
+        thread::sleep(Duration::from_millis(2500));
+        let captured = recording.started_at.elapsed().as_secs_f64();
+        let audio = stop_loopback_recording(Some(recording)).unwrap().unwrap();
+        assert!(matches!(audio, LoopbackAudio::Aac(_)), "audio was not encoded while recording");
+        let audio_path = audio.path().to_path_buf();
+        let audio_seconds = duration(&probe(&audio_path));
+        assert!(
+            (audio_seconds - (captured - lead)).abs() < 0.25,
+            "audio lasts {audio_seconds:.3}s, expected about {:.3}s",
+            captured - lead
+        );
+
+        mux_recording_audio("ffmpeg", &video, &audio, lead).unwrap();
+        let muxed = probe(&video);
+        assert!(muxed.contains("codec_name=h264") && muxed.contains("codec_name=aac"), "{muxed}");
+        assert!(muxed.contains("nb_frames=60"), "video frames were lost: {muxed}");
+        assert!((duration(&muxed) - 2.0).abs() < 0.1, "{muxed}");
+        assert!(!audio_path.exists(), "temporary audio was left behind");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn region_selection_ignores_windows_from_earlier_selections() {
@@ -4498,14 +5938,15 @@ mod tests {
     #[test]
     #[ignore = "records live system audio through ScreenCaptureKit"]
     fn screencapturekit_records_system_audio() {
-        let recording = start_loopback_recording().unwrap();
+        let recording = start_loopback_recording("ffmpeg").unwrap();
         let mut sound = Command::new("afplay")
             .arg("/System/Library/Sounds/Glass.aiff")
             .spawn()
             .unwrap();
         thread::sleep(Duration::from_secs(2));
         let _ = sound.wait();
-        let path = stop_loopback_recording(Some(recording)).unwrap().unwrap();
+        let audio = stop_loopback_recording(Some(recording)).unwrap().unwrap();
+        let path = audio.path().to_path_buf();
         let output = Command::new(resolve_program("ffprobe"))
             .args(["-v", "error", "-show_entries", "stream=codec_name,sample_rate,channels:format=duration", "-of", "default=noprint_wrappers=1"])
             .arg(&path)
@@ -4554,6 +5995,112 @@ mod tests {
             (standard.codec, standard.sample_rate, standard.channels),
             ("pcm_s16le", 44_100, 2)
         );
+    }
+
+    #[test]
+    fn recording_progress_lines_give_frames_and_time() {
+        let line = "frame=   12 fps=0.0 q=12.0 size=       0KiB time=00:00:00.21 bitrate=   1.8kbits/s speed=N/A elapsed=0:00:00.47";
+        assert_eq!(parse_recording_progress(line), Some((12, 0.21)));
+        assert_eq!(
+            parse_recording_progress("frame= 7200 fps= 60 q=12.0 size=1KiB time=01:02:03.50 bitrate=1kbits/s"),
+            Some((7200, 3723.5))
+        );
+        assert_eq!(parse_recording_progress("frame=    0 fps=0.0 q=0.0 size=0KiB time=N/A bitrate=N/A"), None);
+        assert_eq!(parse_recording_progress("frame=    1 fps=0.0 q=0.0 size=0KiB time=-00:00:00.02 bitrate=N/A"), None);
+        assert_eq!(parse_recording_progress("Press [q] to stop, [?] for help"), None);
+    }
+
+    /// Hands out stderr the way a running FFmpeg does: in pieces, over time.
+    struct TimedLog(std::collections::VecDeque<(Instant, Vec<u8>)>);
+
+    impl Read for TimedLog {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let Some((at, bytes)) = self.0.pop_front() else {
+                return Ok(0);
+            };
+            thread::sleep(at.saturating_duration_since(Instant::now()));
+            buffer[..bytes.len()].copy_from_slice(&bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    #[test]
+    fn recording_log_finds_the_first_frame_and_keeps_the_text() {
+        let launched = Instant::now();
+        let first_frame = launched + Duration::from_millis(260);
+        let piece = |after_ms: u64, text: &str| {
+            (launched + Duration::from_millis(after_ms), text.as_bytes().to_vec())
+        };
+        // Progress lines end in a carriage return and may be split across reads.
+        // Each is printed later than the time it reports: 30 ms later, except
+        // one that is only 10 ms late and so gives the closest estimate.
+        let mut pieces = vec![
+            piece(40, "Input #0, lavfi, from 'x':\r\nPress [q] to stop, [?] for help\r\n"),
+            piece(270, "frame=    1 fps=0.0 q=12.0 size=0KiB ti"),
+            piece(290, "me=00:00:00.00 bitrate=N/A\r"),
+        ];
+        for index in 1..FIRST_FRAME_PROGRESS_LINES as u64 {
+            let written_ms = index * 20;
+            let delay_ms = if index == 7 { 10 } else { 30 };
+            pieces.push(piece(
+                260 + written_ms + delay_ms,
+                &format!(
+                    "frame={:5} fps=0.0 q=12.0 size=0KiB time=00:00:00.{:02} bitrate=N/A\r",
+                    index + 1,
+                    written_ms / 10
+                ),
+            ));
+        }
+        // Printed after the estimate is settled, so it must change nothing.
+        let settled_ms = 260 + FIRST_FRAME_PROGRESS_LINES as u64 * 20 + 40;
+        pieces.push(piece(
+            settled_ms,
+            "frame=  900 fps= 60 q=12.0 size=0KiB time=00:00:09.00 bitrate=N/A\r",
+        ));
+        pieces.push(piece(settled_ms + 10, "[out#0/mp4] video:10KiB\r\n"));
+        let log = TimedLog(pieces.into_iter().collect());
+        let (sender, receiver) = mpsc::channel();
+        let output = watch_recording_log(log, move |first_frame_at| {
+            sender.send(first_frame_at).unwrap();
+        })
+        .finish();
+
+        let reported = receiver.recv().unwrap().expect("a first-frame time");
+        assert!(receiver.try_recv().is_err(), "the first frame is reported once");
+        assert_eq!(output.first_frame_at, Some(reported));
+        // The closest estimate is 10 ms late; sleeping can only add to that.
+        let late_by = reported.saturating_duration_since(first_frame);
+        assert!(reported >= first_frame && late_by < Duration::from_millis(200), "late by {late_by:?}");
+        assert!(output.text.starts_with("Input #0, lavfi"));
+        assert!(output.text.ends_with("video:10KiB\r\n"));
+
+        let audio_started_at = launched - Duration::from_millis(100);
+        let lead = audio_lead_from_first_frame(Some(reported), audio_started_at, 0.1);
+        assert!((0.36..0.56).contains(&lead), "lead {lead}");
+        assert_eq!(audio_lead_from_first_frame(None, audio_started_at, 0.1), 0.1);
+    }
+
+    #[test]
+    fn playout_delay_is_the_median_within_trusted_bounds() {
+        let delays = |values: &[f64]| values.iter().copied().collect::<std::collections::VecDeque<_>>();
+        assert_eq!(typical_playout_delay(&delays(&[])), 0.0);
+        // One packet read late does not move the result.
+        assert_eq!(typical_playout_delay(&delays(&[0.044, 0.046, 0.045, -0.2, 0.045])), 0.045);
+        assert_eq!(typical_playout_delay(&delays(&[-0.01, -0.02, -0.015])), 0.0);
+        assert_eq!(typical_playout_delay(&delays(&[0.4, 0.5, 0.45])), MAX_PLAYOUT_DELAY_SECONDS);
+        assert_eq!(typical_playout_delay(&delays(&[f64::NAN, 0.03])), 0.03);
+    }
+
+    #[test]
+    fn recording_log_without_progress_still_reports_once() {
+        let (sender, receiver) = mpsc::channel();
+        let output = watch_recording_log(&b"Unknown filter 'ddagrab'\n"[..], move |first_frame_at| {
+            sender.send(first_frame_at).unwrap();
+        })
+        .finish();
+        assert_eq!(receiver.recv().unwrap(), None);
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(output.text, "Unknown filter 'ddagrab'\n");
     }
 
     #[test]

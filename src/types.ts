@@ -41,6 +41,7 @@ export type VideoInfo = {
   height: number
   durationSeconds: number
   frameRate?: number | null
+  browserSafe?: boolean
 }
 
 export type PreviewCache = {
