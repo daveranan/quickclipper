@@ -61,6 +61,8 @@ const RECORDING_LOG_KEEP_BYTES: usize = 32 * 1024;
 /// fill the pipe, and works out when the first frame was captured.
 struct RecordingLog {
     thread: thread::JoinHandle<RecordingLogOutput>,
+    /// Set as soon as FFmpeg reports having written a frame.
+    saw_frame: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -104,6 +106,8 @@ fn watch_recording_log<R: Read + Send + 'static>(
     mut stderr: R,
     on_first_frame: impl FnOnce(Option<Instant>) + Send + 'static,
 ) -> RecordingLog {
+    let saw_frame = Arc::new(AtomicBool::new(false));
+    let frame_seen = saw_frame.clone();
     let thread = thread::spawn(move || {
         let mut on_first_frame = Some(on_first_frame);
         let mut first_frame_at: Option<Instant> = None;
@@ -139,11 +143,15 @@ fn watch_recording_log<R: Read + Send + 'static>(
                     }
                     continue;
                 }
-                let estimate = parse_recording_progress(&String::from_utf8_lossy(&line))
-                    .filter(|(frames, _)| *frames > 0)
+                let progress = parse_recording_progress(&String::from_utf8_lossy(&line))
+                    .filter(|(frames, _)| *frames > 0);
+                line.clear();
+                if progress.is_some() {
+                    frame_seen.store(true, Ordering::SeqCst);
+                }
+                let estimate = progress
                     .and_then(|(_, seconds)| Duration::try_from_secs_f64(seconds).ok())
                     .and_then(|written| arrived.checked_sub(written));
-                line.clear();
                 if let Some(estimate) = estimate {
                     first_frame_at =
                         Some(first_frame_at.map_or(estimate, |best| best.min(estimate)));
@@ -169,7 +177,38 @@ fn watch_recording_log<R: Read + Send + 'static>(
             first_frame_at,
         }
     });
-    RecordingLog { thread }
+    RecordingLog { thread, saw_frame }
+}
+
+/// How long a recorder that has recorded nothing is given to quit when asked.
+const EMPTY_RECORDER_QUIT_GRACE: Duration = Duration::from_secs(3);
+
+/// Waits for a recorder that has been asked to quit. FFmpeg only reads that
+/// request between frames, so a recorder still waiting for its first frame
+/// (as can happen while the display is off) would never exit. If nothing has been
+/// recorded by the end of `grace` it is ended instead, and the result is
+/// `Ok(None)`. Once anything has been recorded the wait has no limit: ending
+/// FFmpeg then would leave a file that cannot be played.
+fn wait_for_recorder_exit(
+    child: &mut Child,
+    has_recorded: impl Fn() -> bool,
+    grace: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let asked_at = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if has_recorded() {
+            return child.wait().map(Some);
+        }
+        if asked_at.elapsed() >= grace {
+            let _ = child.kill();
+            child.wait()?;
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// How much earlier than the video the audio capture started.
@@ -2567,7 +2606,20 @@ fn stop_recording_sync(
             }
         }
     }
-    let exit = recording.child.wait();
+    // Either sign is enough: the log shows a written frame, or the file has
+    // its header, which FFmpeg writes once the first frame has arrived.
+    let saw_frame = recording.log.as_ref().map(|log| log.saw_frame.clone());
+    let has_recorded = || {
+        saw_frame
+            .as_ref()
+            .is_some_and(|seen| seen.load(Ordering::SeqCst))
+            || fs::metadata(&recording.path).is_ok_and(|file| file.len() > 0)
+    };
+    let exit = wait_for_recorder_exit(
+        &mut recording.child,
+        &has_recorded,
+        EMPTY_RECORDER_QUIT_GRACE,
+    );
     // Reading the log to its end also hands the audio its start position if a
     // very short recording has not done so yet, so do it before audio stops.
     let log = match (&exit, recording.log.take()) {
@@ -2579,7 +2631,18 @@ fn stop_recording_sync(
     let audio_result = stop_loopback_recording(recording.audio.take());
 
     let status = match exit {
-        Ok(status) => status,
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            if let Ok(Some(audio)) = audio_result {
+                let _ = fs::remove_file(audio.path());
+            }
+            if fs::metadata(&recording.path).is_ok_and(|file| file.len() == 0) {
+                let _ = fs::remove_file(&recording.path);
+            }
+            return Err(
+                "Nothing was recorded: the screen sent no picture. Is the display on?".to_string(),
+            );
+        }
         Err(error) => {
             if let Ok(Some(audio)) = audio_result {
                 let _ = fs::remove_file(audio.path());
@@ -2636,16 +2699,9 @@ fn reset_recording(
         .lock()
         .map_err(|_| "Recording lock failed.".to_string())?;
     if let Some(mut recording) = guard.take() {
-        let path = recording.path.clone();
-        stop_recording_overlay(&mut recording.overlay_child);
-        if let Some(stdin) = recording.child.stdin.as_mut() {
-            let _ = stdin.write_all(b"q\n");
-        }
-        let _ = recording.child.wait();
-        if let Ok(Some(audio)) = stop_loopback_recording(recording.audio.take()) {
-            let _ = fs::remove_file(audio.path());
-        }
-        let _ = fs::remove_file(path);
+        // The take being replaced is thrown away, so FFmpeg is ended rather
+        // than asked to finish a file nobody will open.
+        terminate_active_recording(&mut recording);
     }
 
     let active = spawn_recording(request, &app)?;
@@ -6101,6 +6157,120 @@ $form.Close()
         assert_eq!(receiver.recv().unwrap(), None);
         assert!(receiver.try_recv().is_err());
         assert_eq!(output.text, "Unknown filter 'ddagrab'\n");
+    }
+
+    #[test]
+    fn recording_log_notes_the_first_written_frame() {
+        let saw_frame = |text: &'static str| {
+            let log = watch_recording_log(text.as_bytes(), |_| {});
+            let saw_frame = log.saw_frame.clone();
+            log.finish();
+            saw_frame.load(Ordering::SeqCst)
+        };
+        assert!(!saw_frame("frame=    0 fps=0.0 q=0.0 size=0KiB time=N/A bitrate=N/A\r"));
+        assert!(saw_frame(
+            "frame=    0 fps=0.0 q=0.0 size=0KiB time=N/A\rframe=    3 fps=0.0 q=12.0 size=0KiB time=00:00:00.05 bitrate=7.5kbits/s\r"
+        ));
+    }
+
+    /// A stand-in recorder that runs for about `seconds` and, like FFmpeg
+    /// waiting for its first frame, never reads what it is sent.
+    fn unresponsive_recorder(seconds: u32) -> Child {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = hidden_command("ping");
+            command.args(["-n", &(seconds + 1).to_string(), "127.0.0.1"]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = Command::new("sleep");
+            command.arg(seconds.to_string());
+            command
+        };
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn stopping_a_recording_with_no_frames_fails_instead_of_waiting_forever() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("recording.mp4");
+        fs::write(&path, b"").unwrap();
+        let mut child = unresponsive_recorder(120);
+        let log = watch_recording_log(child.stderr.take().unwrap(), |_| {});
+        let recording = ActiveRecording {
+            child,
+            overlay_child: None,
+            audio: None,
+            audio_lead_seconds: 0.0,
+            log: Some(log),
+            path: path.clone(),
+        };
+        let asked_at = Instant::now();
+        let stopped = stop_recording_sync(recording, AppSettings::default());
+        let error = stopped.err().expect("an empty recording was reported as stopped");
+        assert!(error.contains("Nothing was recorded"), "{error}");
+        assert!(asked_at.elapsed() < EMPTY_RECORDER_QUIT_GRACE + Duration::from_secs(10));
+        assert!(!path.exists(), "the empty recording was left behind");
+    }
+
+    /// Restarting a recording throws the running take away without waiting
+    /// for FFmpeg to finish its file.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "records the live desktop and system audio"]
+    fn a_discarded_recording_leaves_nothing_behind() {
+        let display = desktop_duplication_displays().unwrap()[0];
+        let mut settings = AppSettings::default();
+        settings.ffmpeg_path =
+            std::env::var("QUICKCLIPPER_TEST_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string());
+        let request = RecordingRequest {
+            x: display.left + 20,
+            y: display.top + 20,
+            width: 320,
+            height: 180,
+            settings,
+        };
+        let mut recording = start_capture(&request).unwrap();
+        thread::sleep(Duration::from_secs(1));
+        terminate_active_recording(&mut recording);
+        assert!(recording.child.try_wait().unwrap().is_some(), "FFmpeg is still running");
+        assert!(!recording.path.exists(), "the discarded recording was left behind");
+    }
+
+    #[test]
+    fn a_recorder_that_recorded_nothing_is_ended_after_the_grace() {
+        let mut recorder = unresponsive_recorder(60);
+        let asked_at = Instant::now();
+        let exit = wait_for_recorder_exit(&mut recorder, || false, Duration::from_millis(300));
+        assert!(exit.unwrap().is_none(), "the recorder was not ended");
+        assert!(asked_at.elapsed() >= Duration::from_millis(300));
+        assert!(asked_at.elapsed() < Duration::from_secs(10));
+        assert!(recorder.try_wait().unwrap().is_some(), "the recorder is still running");
+    }
+
+    #[test]
+    fn a_recorder_that_starts_recording_during_the_grace_is_left_to_finish() {
+        let mut recorder = unresponsive_recorder(2);
+        let asked_at = Instant::now();
+        // The first frame arrives after the request to stop, within the grace.
+        let has_recorded = || asked_at.elapsed() >= Duration::from_millis(100);
+        let exit = wait_for_recorder_exit(&mut recorder, has_recorded, Duration::from_millis(300));
+        let status = exit.unwrap().expect("a recorder with frames was ended");
+        assert!(status.success(), "the recorder did not finish on its own: {status}");
+        assert!(asked_at.elapsed() >= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_recorder_that_quits_when_asked_is_not_ended() {
+        let mut recorder = unresponsive_recorder(0);
+        let exit = wait_for_recorder_exit(&mut recorder, || false, Duration::from_secs(30));
+        assert!(exit.unwrap().is_some());
     }
 
     #[test]
