@@ -585,20 +585,59 @@ fn save_settings(settings: AppSettings) -> Result<(), String> {
     fs::write(path, json).map_err(|error| error.to_string())
 }
 
+const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mov", "mkv", "webm", "avi", "wmv", "m4v", "gif", "flv", "ts", "m2ts", "mts", "mpg",
+    "mpeg", "ogv", "3gp", "mxf",
+];
+
+fn is_supported_video_path(path: &Path) -> bool {
+    let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    let lower = extension.to_ascii_lowercase();
+    SUPPORTED_VIDEO_EXTENSIONS.iter().any(|allowed| *allowed == lower)
+}
+
+fn validate_video_source_path(source_path: &Path) -> Result<(), String> {
+    if !source_path.exists() {
+        return Err("Video file not found.".to_string());
+    }
+    if !source_path.is_file() {
+        return Err("Drop a video file, not a folder.".to_string());
+    }
+    if !is_supported_video_path(source_path) {
+        return Err("Unsupported file type. Drop a video file.".to_string());
+    }
+    Ok(())
+}
+
+fn open_video_file(settings: &AppSettings, source_path: &Path) -> Result<VideoInfo, String> {
+    validate_video_source_path(source_path)?;
+    let Some(mut info) = probe_video_file(settings, source_path, source_path)? else {
+        return Err("Could not read a valid video stream from this file.".to_string());
+    };
+    let imported = import_to_workspace(source_path)?;
+    info.path = imported.to_string_lossy().to_string();
+    Ok(info)
+}
+
 #[tauri::command]
 fn open_video_dialog(settings: AppSettings) -> Result<Option<VideoInfo>, String> {
     let Some(source_path) = rfd::FileDialog::new()
-        .add_filter(
-            "Video",
-            &["mp4", "mov", "mkv", "webm", "avi", "wmv", "m4v", "gif"],
-        )
+        .add_filter("Video", SUPPORTED_VIDEO_EXTENSIONS)
         .pick_file()
     else {
         return Ok(None);
     };
 
-    let imported = import_to_workspace(&source_path)?;
-    probe_video_file(&settings, &imported, &source_path)
+    open_video_file(&settings, &source_path).map(Some)
+}
+
+#[tauri::command]
+async fn open_video_path(path: String, settings: AppSettings) -> Result<VideoInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || open_video_file(&settings, Path::new(&path)))
+        .await
+        .map_err(|error| format!("Video open worker failed: {error}"))?
 }
 
 #[tauri::command]
@@ -2918,8 +2957,11 @@ fn import_to_workspace(source: &Path) -> Result<PathBuf, String> {
     let extension = source
         .extension()
         .and_then(|value| value.to_str())
-        .unwrap_or("mp4");
-    let destination = media_root()?.join(format!("source-{}.{}", timestamp(), extension));
+        .filter(|value| !value.is_empty() && value.chars().all(|ch| ch.is_ascii_alphanumeric()))
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_else(|| "mp4".to_string());
+    let suffix = Uuid::new_v4().simple().to_string();
+    let destination = media_root()?.join(format!("source-{}-{}.{}", timestamp(), &suffix[..8], extension));
     fs::copy(source, &destination).map_err(|error| error.to_string())?;
     Ok(destination)
 }
@@ -5154,6 +5196,7 @@ pub fn run() {
             save_settings,
             set_start_at_login,
             open_video_dialog,
+            open_video_path,
             prepare_preview_cache,
             prepare_playback_source,
             extract_exact_frame,
@@ -6295,5 +6338,104 @@ $form.Close()
             capture_packet_alignment(None, 0, 480, false),
             (0, 0, None)
         );
+    }
+
+    #[test]
+    fn supported_video_path_checks_extensions_case_insensitively() {
+        assert!(is_supported_video_path(Path::new("clip.mp4")));
+        assert!(is_supported_video_path(Path::new("C:\\Videos\\CLIP.MOV")));
+        assert!(is_supported_video_path(Path::new("/tmp/capture.Mkv")));
+        assert!(is_supported_video_path(Path::new("anim.gif")));
+        assert!(!is_supported_video_path(Path::new("notes.txt")));
+        assert!(!is_supported_video_path(Path::new("photo.png")));
+        assert!(!is_supported_video_path(Path::new("audio.mp3")));
+        assert!(!is_supported_video_path(Path::new("noextension")));
+        assert!(!is_supported_video_path(Path::new(".mp4")));
+    }
+
+    #[test]
+    fn validate_video_source_path_rejects_missing_folders_and_non_videos() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing.mp4");
+        assert!(validate_video_source_path(&missing).is_err());
+
+        assert!(validate_video_source_path(temp.path()).is_err());
+
+        let text_file = temp.path().join("notes.txt");
+        fs::write(&text_file, b"hello").unwrap();
+        assert!(validate_video_source_path(&text_file).is_err());
+
+        let video_file = temp.path().join("clip.MP4");
+        fs::write(&video_file, b"placeholder").unwrap();
+        assert!(validate_video_source_path(&video_file).is_ok());
+    }
+
+    #[test]
+    fn import_to_workspace_assigns_unique_paths_for_back_to_back_imports() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("Sample.MP4");
+        fs::write(&source, b"sample-video-bytes").unwrap();
+
+        let first = import_to_workspace(&source).unwrap();
+        let second = import_to_workspace(&source).unwrap();
+        let _cleanup_first = fs::remove_file(&first);
+        let _cleanup_second = fs::remove_file(&second);
+
+        assert_ne!(first, second);
+        assert_eq!(first.extension().and_then(|v| v.to_str()), Some("mp4"));
+        assert_eq!(second.extension().and_then(|v| v.to_str()), Some("mp4"));
+    }
+
+    #[test]
+    fn open_video_file_probes_and_imports_dropped_video() {
+        let settings = AppSettings::default();
+        let ffmpeg_ok = hidden_command(&settings.ffmpeg_path)
+            .arg("-version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !ffmpeg_ok {
+            eprintln!("ffmpeg unavailable; skipping open_video_file integration test");
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("dropped clip.MP4");
+        run_command(
+            &settings.ffmpeg_path,
+            &[
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x64:r=30:d=0.5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-preset",
+                "ultrafast",
+                &source.to_string_lossy(),
+            ],
+            "Test video generation failed",
+        )
+        .unwrap();
+
+        let info = open_video_file(&settings, &source).unwrap();
+        let imported_path = PathBuf::from(&info.path);
+        assert_eq!(info.original_path, source.to_string_lossy());
+        assert_ne!(imported_path, source);
+        assert!(imported_path.exists());
+        assert_eq!(info.width, 64);
+        assert_eq!(info.height, 64);
+        assert!(info.duration_seconds > 0.2);
+        assert!(info.browser_safe);
+        let _ = fs::remove_file(&imported_path);
+
+        let corrupt = temp.path().join("corrupt.mp4");
+        fs::write(&corrupt, b"not a valid video").unwrap();
+        assert!(open_video_file(&settings, &corrupt).is_err());
     }
 }

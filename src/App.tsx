@@ -2,6 +2,8 @@ import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } fro
 import type { PointerEvent as ReactPointerEvent } from 'react'
 import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
+import type { DragDropEvent } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { register, unregisterAll } from '@tauri-apps/plugin-global-shortcut'
 import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification'
@@ -91,6 +93,8 @@ import {
 import type { SpeedRange, TimelineFrameSegment } from '@/viewerMedia'
 import { runExportJob } from '@/exportJob'
 import type { ExportOperation } from '@/exportJob'
+import { reduceFileDropEvent } from '@/fileDrop'
+import type { FileDropOverlayState } from '@/fileDrop'
 
 // Chromium (WebView2) rejects playbackRate outside this band; faster previews seek instead.
 const MIN_MEDIA_RATE = 0.0625
@@ -246,10 +250,13 @@ function MainApp() {
   const [snappingEnabled, setSnappingEnabled] = useState(true)
   const [syncLinked, setSyncLinked] = useState(true)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [fileDropOverlay, setFileDropOverlay] = useState<FileDropOverlayState>(null)
+  const fileDropOverlayRef = useRef<FileDropOverlayState>(null)
   const [isGeneratingWaveform, setIsGeneratingWaveform] = useState(false)
   const [suppressProxyCache, setSuppressProxyCache] = useState(false)
   const [lockedTimelineDuration, setLockedTimelineDuration] = useState<number | null>(null)
   const frameRequestRef = useRef(0)
+  const openRequestRef = useRef(0)
   const clipEpochRef = useRef(0)
   const currentTimeRef = useRef(0)
   const exactFramePendingRef = useRef(false)
@@ -955,7 +962,10 @@ function MainApp() {
 
   const loadClip = useCallback(
     async (nextClip: VideoInfo) => {
+      openRequestRef.current += 1
       const clipEpoch = ++clipEpochRef.current
+      playbackRef.current?.pause()
+      setIsPlaying(false)
       cancelStepVideoFrameCallback()
       frameRequestRef.current += 1
       exactFramePendingRef.current = false
@@ -1099,17 +1109,45 @@ function MainApp() {
   })
 
   const openVideo = async () => {
+    const requestId = ++openRequestRef.current
     setStatus('Opening video')
+    let nextClip: VideoInfo | null
     try {
-      const nextClip = await tauriInvoke<VideoInfo | null>('open_video_dialog', { settings })
-      if (nextClip) {
-        await loadClip(nextClip)
-      } else {
-        setStatus('Ready')
-      }
+      nextClip = await tauriInvoke<VideoInfo | null>('open_video_dialog', { settings })
     } catch (error) {
-      setStatus(shortError(error))
+      if (requestId === openRequestRef.current) {
+        setStatus(shortError(error))
+      }
+      return
     }
+    if (requestId !== openRequestRef.current) {
+      return
+    }
+    if (nextClip) {
+      await loadClip(nextClip)
+    } else {
+      setStatus('Ready')
+    }
+  }
+
+  const openVideoPath = async (path: string) => {
+    const requestId = ++openRequestRef.current
+    setSettingsOpen(false)
+    setStatus(`Opening ${fileName(path)}`)
+    void focusAppWindow().catch(() => undefined)
+    let nextClip: VideoInfo
+    try {
+      nextClip = await tauriInvoke<VideoInfo>('open_video_path', { path, settings })
+    } catch (error) {
+      if (requestId === openRequestRef.current) {
+        setStatus(shortError(error))
+      }
+      return
+    }
+    if (requestId !== openRequestRef.current) {
+      return
+    }
+    await loadClip(nextClip)
   }
 
   const saveSettings = async () => {
@@ -2302,6 +2340,59 @@ function MainApp() {
     }
   }, [settings.recordHotkey, settings.resetHotkey])
 
+  const handleDragDropEvent = useEffectEvent((payload: DragDropEvent) => {
+    const transition = reduceFileDropEvent(fileDropOverlayRef.current, payload)
+    fileDropOverlayRef.current = transition.overlay
+    setFileDropOverlay(transition.overlay)
+    if (transition.droppedPath) {
+      void openVideoPath(transition.droppedPath)
+    } else if (transition.unsupportedFileName) {
+      setStatus(`Unsupported file: ${transition.unsupportedFileName} (drop a video file)`)
+    }
+  })
+
+  useEffect(() => {
+    const preventNavigation = (event: DragEvent) => {
+      event.preventDefault()
+    }
+    const clearStaleOverlay = () => {
+      if (fileDropOverlayRef.current !== null) {
+        fileDropOverlayRef.current = null
+        setFileDropOverlay(null)
+      }
+    }
+    window.addEventListener('dragover', preventNavigation)
+    window.addEventListener('drop', preventNavigation)
+    window.addEventListener('pointerdown', clearStaleOverlay)
+
+    let disposed = false
+    let unlisten: (() => void) | null = null
+    if (canUseTauri()) {
+      void getCurrentWebview()
+        .onDragDropEvent((event) => {
+          if (!disposed) {
+            handleDragDropEvent(event.payload)
+          }
+        })
+        .then((cleanup) => {
+          if (disposed) {
+            cleanup()
+          } else {
+            unlisten = cleanup
+          }
+        })
+        .catch(() => undefined)
+    }
+
+    return () => {
+      disposed = true
+      unlisten?.()
+      window.removeEventListener('dragover', preventNavigation)
+      window.removeEventListener('drop', preventNavigation)
+      window.removeEventListener('pointerdown', clearStaleOverlay)
+    }
+  }, [])
+
   useEffect(() => {
     if (!canUseTauri()) {
       return
@@ -2464,7 +2555,7 @@ function MainApp() {
           </div>
         </div>
         <div className="top-center">
-          <span>{clip ? `${formatTime(keptSeconds)} kept` : 'Open or record a clip'}</span>
+          <span>{clip ? `${formatTime(keptSeconds)} kept` : 'Open, drop, or record a clip'}</span>
         </div>
         <div className="top-actions">
           <Button size="icon" variant="subtle" disabled={!canUndo} onClick={undoEdit}>
@@ -2700,7 +2791,7 @@ function MainApp() {
             {!previewSrc && !clipMediaSrc && !suppressProxyCache && (
               <div className="empty-viewer">
                 <Film className="size-12" />
-                <span>{isPreparing ? 'Preparing preview' : 'Open or record a clip'}</span>
+                <span>{isPreparing ? 'Preparing preview' : 'Drop a video here, or open / record a clip'}</span>
               </div>
             )}
             {clip && <CropOverlay crop={crop} sourceWidth={clip.width} sourceHeight={clip.height} view={viewerView} forceAspectLock={autoFit720} onBeginEdit={() => beginEdit('Crop')} onEndEdit={finishEdit} onChange={applyCropChange} />}
@@ -3245,6 +3336,26 @@ function MainApp() {
               </Button>
             </div>
           </section>
+        </div>
+      )}
+      {fileDropOverlay && (
+        <div
+          className={`file-drop-overlay${fileDropOverlay.kind === 'unsupported' ? ' unsupported' : ''}`}
+          aria-live="polite"
+        >
+          <div className="file-drop-frame">
+            <div className="file-drop-card">
+              <Film className="size-8" />
+              <strong>{fileDropOverlay.kind === 'valid' ? 'Drop video to open' : 'Unsupported file'}</strong>
+              <span className="file-drop-name">{fileDropOverlay.fileName}</span>
+              {fileDropOverlay.kind === 'valid' && fileDropOverlay.totalCount > 1 && (
+                <span className="file-drop-hint">Opening the first video file</span>
+              )}
+              {fileDropOverlay.kind === 'unsupported' && (
+                <span className="file-drop-hint">Drop a video file (MP4, MOV, MKV, WebM, AVI, GIF…)</span>
+              )}
+            </div>
+          </div>
         </div>
       )}
       <div className="debug-status">{status}</div>
