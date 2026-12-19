@@ -21,6 +21,8 @@ export type AppSettings = {
   startWithWindows: boolean
   startHiddenInTray: boolean
   recordHotkey: string
+  pickerHotkey: string
+  alternatePickerHotkey: string
   resetHotkey: string
   githubRepositoryUrl: string
 }
@@ -107,6 +109,9 @@ export type BenchmarkResult = {
 }
 
 export type RecordingRequest = {
+  hwnd?: number
+  pid?: number
+  fullScreen?: boolean
   x: number
   y: number
   width: number

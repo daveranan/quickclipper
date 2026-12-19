@@ -4,6 +4,7 @@ import test from 'node:test'
 import {
   adjacentSourceFrame,
   cachedPreviewIndex,
+  canSeekVideo,
   effectiveVideoFrameRate,
   frameDuration,
   isCurrentFrameRequest,
@@ -200,4 +201,13 @@ test('timelineDurationForEdited shrinks when cuts reduce kept duration', () => {
   assert.equal(timelineDurationForEdited(12, 0), 42)
   assert.equal(timelineDurationForEdited(8, 2, 15, 0), 45)
   assert.equal(timelineDurationForEdited(0, 0), 30)
+})
+
+test('an in-flight seek remains eligible for coalescing while frame data is unavailable', () => {
+  const video = { readyState: 1, videoWidth: 1920, error: null }
+  assert.equal(canSeekVideo(video), true)
+  assert.equal(canSeekVideo({ ...video, readyState: 0 }), false)
+  assert.equal(canSeekVideo({ ...video, videoWidth: 0 }), false)
+  assert.equal(canSeekVideo({ ...video, error: new Error() }), false)
+  assert.equal(canSeekVideo(null), false)
 })

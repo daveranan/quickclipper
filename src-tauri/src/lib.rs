@@ -22,6 +22,10 @@ use tauri::{
 use uuid::Uuid;
 
 mod export_job;
+mod hotkeys;
+mod preview;
+mod recovery;
+use preview::{Preview, PreviewJobs};
 use export_job::{ExportControl, ExportJobs};
 
 struct AppState {
@@ -41,6 +45,7 @@ type RecordingOverlay = Child;
 type RecordingOverlay = tauri::WebviewWindow;
 
 struct ActiveRecording {
+    nvenc: bool,
     child: Child,
     overlay_child: Option<RecordingOverlay>,
     audio: Option<LoopbackRecording>,
@@ -48,7 +53,7 @@ struct ActiveRecording {
     /// log never says when its first frame arrived.
     audio_lead_seconds: f64,
     log: Option<RecordingLog>,
-    path: PathBuf,
+    take: recovery::Take,
 }
 
 /// How many progress lines are read before the first frame's time is settled:
@@ -187,24 +192,28 @@ const EMPTY_RECORDER_QUIT_GRACE: Duration = Duration::from_secs(3);
 /// request between frames, so a recorder still waiting for its first frame
 /// (as can happen while the display is off) would never exit. If nothing has been
 /// recorded by the end of `grace` it is ended instead, and the result is
-/// `Ok(None)`. Once anything has been recorded the wait has no limit: ending
-/// FFmpeg then would leave a file that cannot be played.
+/// `Ok(None)`. A stalled writer with frames gets more time to flush, then
+/// leaves its complete fragments available for recovery.
 fn wait_for_recorder_exit(
     child: &mut Child,
     has_recorded: impl Fn() -> bool,
     grace: Duration,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
     let asked_at = Instant::now();
+    let mut started = false;
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
         }
-        if has_recorded() {
-            return child.wait().map(Some);
-        }
-        if asked_at.elapsed() >= grace {
+        started = started || has_recorded();
+        let limit = if started { Duration::from_secs(15) } else { grace };
+        if asked_at.elapsed() >= limit {
             let _ = child.kill();
             child.wait()?;
+            if started {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,
+                    "Recorder stopped responding. Check Recover in the Media Pool."));
+            }
             return Ok(None);
         }
         thread::sleep(Duration::from_millis(20));
@@ -230,7 +239,8 @@ impl Drop for AppState {
     fn drop(&mut self) {
         let active = self.recording.get_mut().ok().and_then(Option::take);
         if let Some(mut recording) = active {
-            terminate_active_recording(&mut recording);
+            // Shutdown must not have the destructive semantics of Reset.
+            interrupt_recording(&mut recording);
         }
     }
 }
@@ -243,6 +253,7 @@ enum LoopbackAudio {
     Wav(PathBuf, f64),
 }
 
+#[cfg(test)]
 impl LoopbackAudio {
     fn path(&self) -> &Path {
         match self {
@@ -288,6 +299,8 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     start_hidden_in_tray: bool,
     record_hotkey: String,
+    picker_hotkey: String,
+    alternate_picker_hotkey: String,
     reset_hotkey: String,
     github_repository_url: String,
 }
@@ -321,6 +334,8 @@ impl Default for AppSettings {
             start_with_windows: true,
             start_hidden_in_tray: true,
             record_hotkey: default_record_hotkey().to_string(),
+            picker_hotkey: if cfg!(windows) { "Ctrl+Shift+3".into() } else { String::new() },
+            alternate_picker_hotkey: if cfg!(windows) { "Win+Shift+3".into() } else { String::new() },
             reset_hotkey: default_reset_hotkey().to_string(),
             github_repository_url: "https://github.com/daveranan/clipper".to_string(),
         }
@@ -540,6 +555,7 @@ fn extract_screenshot(input_path: &str, seconds_at: f64, settings: &AppSettings)
         &["-c:v", "png", "-pix_fmt", "rgba"],
         settings,
         "Screenshot failed",
+        &ExportControl::default(),
     )?;
     let png = fs::read(&path).map_err(|_| "No video frame was available at this position.".to_string())?;
     image::load_from_memory_with_format(&png, image::ImageFormat::Png)
@@ -550,6 +566,12 @@ fn extract_screenshot(input_path: &str, seconds_at: f64, settings: &AppSettings)
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordingRequest {
+    #[serde(default)]
+    full_screen: bool,
+    #[serde(default)]
+    hwnd: usize,
+    #[serde(default)]
+    pid: u32,
     x: i32,
     y: i32,
     width: u32,
@@ -574,15 +596,29 @@ fn load_settings() -> Result<AppSettings, String> {
     }
 
     let json = fs::read_to_string(path).map_err(|error| error.to_string())?;
-    serde_json::from_str(&json).map_err(|error| error.to_string())
+    parse_settings(&json).map_err(|error| error.to_string())
+}
+
+fn parse_settings(json: &str) -> serde_json::Result<AppSettings> {
+    let mut saved: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json)?;
+    // Upgrade the old Windows default once. A custom or cleared picker
+    // shortcut must never silently acquire another global binding.
+    if cfg!(windows) && !saved.contains_key("alternatePickerHotkey") {
+        match saved.get("pickerHotkey").and_then(|v| v.as_str()) {
+            Some("Super+Shift+3") => { saved.remove("pickerHotkey"); }
+            Some(_) => { saved.insert("alternatePickerHotkey".into(), "".into()); }
+            None => {}
+        }
+    }
+    serde_json::from_value(saved.into())
 }
 
 #[tauri::command]
-fn save_settings(settings: AppSettings) -> Result<(), String> {
+fn save_settings(app: tauri::AppHandle, settings: AppSettings) -> Result<hotkeys::Status, String> {
     let path = settings_path()?;
     ensure_parent(&path)?;
     let json = serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())?;
-    fs::write(path, json).map_err(|error| error.to_string())
+    hotkeys::configure(&app, &settings, Some(|| fs::write(path, json).map_err(|error| error.to_string())))
 }
 
 const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &[
@@ -642,13 +678,16 @@ async fn open_video_path(path: String, settings: AppSettings) -> Result<VideoInf
 
 #[tauri::command]
 async fn prepare_preview_cache(
+    preview_id: String,
+    state: State<'_, PreviewJobs>,
     input_path: String,
     fps: u32,
     max_seconds: f64,
     settings: AppSettings,
 ) -> Result<PreviewCache, String> {
+    let preview = state.get(&preview_id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        prepare_preview_cache_sync(input_path, fps, max_seconds, settings)
+        prepare_preview_cache_sync(input_path, fps, max_seconds, settings, &preview)
     })
     .await
     .map_err(|error| format!("Preview cache worker failed: {error}"))?
@@ -678,8 +717,10 @@ fn prepare_preview_cache_sync(
     fps: u32,
     max_seconds: f64,
     settings: AppSettings,
+    preview: &Preview,
 ) -> Result<PreviewCache, String> {
-    let folder = preview_root()?.join(Uuid::new_v4().to_string());
+    preview.control.check()?;
+    let folder = preview.folder.path().join("thumbnails");
     fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
     let pattern = folder.join("frame_%06d.jpg");
     let pattern_str = pattern.to_string_lossy().to_string();
@@ -687,7 +728,7 @@ fn prepare_preview_cache_sync(
     let keyframe_filter = format!("showinfo,fps={}:round=up,scale=240:-2", fps);
 
     // Fast path: decode keyframes only at 240px across the whole clip.
-    let output = hidden_command(&settings.ffmpeg_path)
+    let output = preview.control.output(hidden_command(&settings.ffmpeg_path)
         .args([
             "-hide_banner",
             "-y",
@@ -700,9 +741,7 @@ fn prepare_preview_cache_sync(
             "-q:v",
             "5",
             &pattern_str,
-        ])
-        .output()
-        .map_err(|error| format!("Preview cache failed: {error}"))?;
+        ]), "Preview cache failed")?;
 
     let mut frames = if output.status.success() {
         collect_preview_frames(&folder)?
@@ -721,11 +760,13 @@ fn prepare_preview_cache_sync(
 
     // Fall back to full decode at low rate if keyframes were missing or too sparse.
     if frames.is_empty() || sparse_keyframes {
+        preview.control.check()?;
         for frame in &frames {
+            preview.control.check()?;
             let _ = fs::remove_file(frame);
         }
         let fallback_filter = format!("fps={}:round=up,scale=240:-2", fps);
-        run_command(
+        preview.control.run(
             &settings.ffmpeg_path,
             &[
                 "-hide_banner",
@@ -743,6 +784,7 @@ fn prepare_preview_cache_sync(
         frames = collect_preview_frames(&folder)?;
     }
 
+    preview.control.check()?;
     Ok(PreviewCache {
         folder: folder.to_string_lossy().to_string(),
         fps,
@@ -752,20 +794,23 @@ fn prepare_preview_cache_sync(
 
 #[tauri::command]
 async fn prepare_playback_source(
+    preview_id: String,
+    state: State<'_, PreviewJobs>,
     input_path: String,
     settings: AppSettings,
 ) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || prepare_playback_source_sync(input_path, settings))
+    let preview = state.get(&preview_id)?;
+    tauri::async_runtime::spawn_blocking(move || prepare_playback_source_sync(input_path, settings, &preview))
         .await
         .map_err(|error| format!("Playback proxy worker failed: {error}"))?
 }
 
-fn prepare_playback_source_sync(input_path: String, settings: AppSettings) -> Result<String, String> {
-    if is_browser_safe_playback(&settings, Path::new(&input_path))? {
+fn prepare_playback_source_sync(input_path: String, settings: AppSettings, preview: &Preview) -> Result<String, String> {
+    if is_browser_safe_playback(&settings, Path::new(&input_path), &preview.control)? {
         return Ok(input_path);
     }
 
-    let proxy = preview_root()?.join(format!("playback-{}.mp4", Uuid::new_v4()));
+    let proxy = preview.folder.path().join("playback.mp4");
     let args = [
         "-hide_banner".to_string(),
         "-y".to_string(),
@@ -792,7 +837,10 @@ fn prepare_playback_source_sync(input_path: String, settings: AppSettings) -> Re
         proxy.to_string_lossy().to_string(),
     ];
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_command(&settings.ffmpeg_path, &refs, "Playback proxy failed")?;
+    if let Err(error) = preview.control.run(&settings.ffmpeg_path, &refs, "Playback proxy failed") {
+        let _ = fs::remove_file(&proxy);
+        return Err(error);
+    }
     Ok(proxy.to_string_lossy().to_string())
 }
 
@@ -803,6 +851,7 @@ fn extract_active_frame_file(
     encode_args: &[&str],
     settings: &AppSettings,
     error_context: &str,
+    control: &export_job::ProcessControl,
 ) -> Result<(), String> {
     if !seconds_at.is_finite() {
         return Err("Invalid frame time.".into());
@@ -825,7 +874,7 @@ fn extract_active_frame_file(
         args.extend_from_slice(after_map);
         args.extend_from_slice(encode_args);
         args.push(&output_arg);
-        match run_command(&settings.ffmpeg_path, &args, error_context) {
+        match control.run(&settings.ffmpeg_path, &args, error_context) {
             Ok(()) if file_ready(output_path) => true,
             Ok(()) => {
                 remove_empty_file(output_path);
@@ -898,6 +947,7 @@ fn extract_exact_frame_to_path(
     seconds_at: f64,
     frame_path: &Path,
     settings: &AppSettings,
+    preview: &Preview,
 ) -> Result<(), String> {
     extract_active_frame_file(
         input_path,
@@ -906,11 +956,14 @@ fn extract_exact_frame_to_path(
         &["-f", "image2", "-q:v", "2"],
         settings,
         "Exact frame failed",
+        &preview.control,
     )
 }
 
 #[tauri::command]
 async fn extract_exact_frame(
+    preview_id: String,
+    state: State<'_, PreviewJobs>,
     input_path: String,
     seconds_at: f64,
     settings: AppSettings,
@@ -918,15 +971,17 @@ async fn extract_exact_frame(
     if !seconds_at.is_finite() {
         return Err("Invalid frame time.".into());
     }
+    let preview = state.get(&preview_id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let folder = preview_root()?.join("exact");
+        preview.control.check()?;
+        let folder = preview.folder.path().join("exact");
         fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
         let frame_path = folder.join(format!(
             "frame-{}-{}.jpg",
             Uuid::new_v4(),
             millis(seconds_at.max(0.0))
         ));
-        extract_exact_frame_to_path(&input_path, seconds_at, &frame_path, &settings)?;
+        extract_exact_frame_to_path(&input_path, seconds_at, &frame_path, &settings, &preview)?;
         Ok(frame_path.to_string_lossy().to_string())
     })
     .await
@@ -935,11 +990,14 @@ async fn extract_exact_frame(
 
 #[tauri::command]
 async fn generate_waveform(
+    preview_id: String,
+    state: State<'_, PreviewJobs>,
     input_path: String,
     points: u32,
     settings: AppSettings,
 ) -> Result<WaveformPeakData, String> {
-    tauri::async_runtime::spawn_blocking(move || generate_waveform_sync(input_path, points, settings))
+    let preview = state.get(&preview_id)?;
+    tauri::async_runtime::spawn_blocking(move || generate_waveform_sync(input_path, points, settings, &preview))
         .await
         .map_err(|error| format!("Waveform worker failed: {error}"))?
 }
@@ -948,8 +1006,9 @@ fn generate_waveform_sync(
     input_path: String,
     points: u32,
     settings: AppSettings,
+    preview: &Preview,
 ) -> Result<WaveformPeakData, String> {
-    let probe = probe_video_file(&settings, Path::new(&input_path), Path::new(&input_path))?
+    let probe = probe_video_file_with_control(&settings, Path::new(&input_path), Path::new(&input_path), &preview.control)?
         .ok_or_else(|| "Could not read media duration.".to_string())?;
     let sample_rate = 24_000_u32;
     let points = points.clamp(512, 65_536);
@@ -973,43 +1032,70 @@ fn generate_waveform_sync(
         "f32le",
         "-",
     ]);
-    let output = command
+    preview.control.check()?;
+    let mut child = command
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|error| format!("Waveform generation failed: {}", error))?;
-    if !output.status.success() || output.stdout.is_empty() {
-        return Ok(WaveformPeakData {
-            duration_seconds: probe.duration_seconds,
-            sample_rate,
-            channels: Vec::new(),
-        });
-    }
-
-    let samples: Vec<f32> = output
-        .stdout
-        .chunks_exact(4)
-        .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).clamp(-1.0, 1.0))
-        .collect();
-    let mut minimums = Vec::new();
-    let mut maximums = Vec::new();
-    for chunk in samples.chunks(samples_per_peak) {
-        let mut min_value = 0.0_f32;
-        let mut max_value = 0.0_f32;
-        for sample in chunk {
-            let sample = *sample;
-            min_value = min_value.min(sample);
-            max_value = max_value.max(sample);
-        }
-        minimums.push(min_value);
-        maximums.push(max_value);
-    }
+    let pcm = child.stdout.take().expect("piped waveform output");
+    // Keep the cancellation watcher responsive even when the pipe is stalled.
+    let (status, channel) = thread::scope(|scope| -> Result<_, String> {
+        let reader = scope.spawn(move || read_waveform_peaks(pcm, samples_per_peak));
+        let status = preview.control.wait(&mut child, "Waveform generation failed")?;
+        let channel = reader.join().map_err(|_| "Waveform reader failed")?
+            .map_err(|error| format!("Waveform read failed: {error}"))?;
+        preview.control.check()?;
+        Ok((status, channel))
+    })?;
+    let channels = if status.success() && !channel.minimums.is_empty() {
+        vec![channel]
+    } else {
+        Vec::new()
+    };
 
     Ok(WaveformPeakData {
         duration_seconds: probe.duration_seconds,
         sample_rate,
-        channels: vec![WaveformPeakChannel { minimums, maximums }],
+        channels,
     })
+}
+
+// Keep only the displayed peaks. A pipe read can split both an f32 sample
+// and a peak, so carry unfinished values across reads.
+fn read_waveform_peaks(mut pcm: impl Read, samples_per_peak: usize) -> std::io::Result<WaveformPeakChannel> {
+    let mut peaks = WaveformPeakChannel { minimums: Vec::new(), maximums: Vec::new() };
+    let mut buffer = [0u8; 32 * 1024];
+    let mut leftover = 0;
+    let mut count = 0;
+    let (mut low, mut high) = (0.0_f32, 0.0_f32);
+    loop {
+        let end = match pcm.read(&mut buffer[leftover..]) {
+            Ok(0) => break,
+            Ok(n) => leftover + n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        for bytes in buffer[..end].chunks_exact(4) {
+            let sample = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).clamp(-1.0, 1.0);
+            low = low.min(sample);
+            high = high.max(sample);
+            count += 1;
+            if count == samples_per_peak {
+                peaks.minimums.push(low);
+                peaks.maximums.push(high);
+                (low, high, count) = (0.0, 0.0, 0);
+            }
+        }
+        leftover = end % 4;
+        buffer.copy_within(end - leftover..end, 0);
+    }
+    if count != 0 {
+        peaks.minimums.push(low);
+        peaks.maximums.push(high);
+    }
+    Ok(peaks)
 }
 
 #[tauri::command]
@@ -1120,128 +1206,24 @@ fn list_audio_devices(settings: AppSettings) -> Result<Vec<String>, String> {
     Ok(devices)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+mod area_picker;
+
+#[cfg(windows)]
+#[tauri::command]
+async fn open_region_selector() -> Result<Option<RecordingRegion>, String> {
+    // Own the Win32 message loop on a dedicated thread, including its DPI context.
+    let (send, mut receive) = tauri::async_runtime::channel(1);
+    thread::Builder::new().name("record-area".into()).spawn(move || {
+        let _ = send.blocking_send(area_picker::select());
+    }).map_err(|error| error.to_string())?;
+    receive.recv().await.ok_or_else(|| "Area picker stopped unexpectedly.".to_string())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 #[tauri::command]
 fn open_region_selector() -> Result<Option<RecordingRegion>, String> {
-    let script = r#"
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class NativeDpi {
-  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
-  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-}
-'@
-try { [NativeDpi]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null } catch { try { [NativeDpi]::SetProcessDPIAware() | Out-Null } catch {} }
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-[System.Windows.Forms.Application]::EnableVisualStyles()
-$bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
-$script:start = $null
-$script:current = $null
-$script:lastRect = $null
-$script:result = $null
-$form = New-Object System.Windows.Forms.Form
-$form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
-$form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
-$form.Bounds = $bounds
-$form.TopMost = $true
-$form.ShowInTaskbar = $false
-$form.BackColor = [System.Drawing.Color]::Black
-$form.Opacity = 0.42
-$form.Cursor = [System.Windows.Forms.Cursors]::Cross
-$form.KeyPreview = $true
-$bindingFlags = [System.Reflection.BindingFlags]::Instance -bor [System.Reflection.BindingFlags]::NonPublic
-$doubleBufferedProperty = $form.GetType().GetProperty('DoubleBuffered', $bindingFlags)
-if ($doubleBufferedProperty) { $doubleBufferedProperty.SetValue($form, $true, $null) }
-$form.Add_KeyDown({ if ($_.KeyCode -eq [System.Windows.Forms.Keys]::Escape) { $script:result = 'cancel'; $form.Close() } })
-$form.Add_MouseDown({
-  if ($_.Button -eq [System.Windows.Forms.MouseButtons]::Right) {
-    $script:result = 'cancel'
-    $form.Close()
-    return
-  }
-  if ($_.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
-  $script:start = New-Object System.Drawing.Point -ArgumentList ($_.X + $bounds.Left), ($_.Y + $bounds.Top)
-  $script:current = $script:start
-  $script:lastRect = $null
-  $form.Invalidate()
-})
-$form.Add_MouseMove({
-  if ($script:start -eq $null) { return }
-  $oldRect = $script:lastRect
-  $script:current = New-Object System.Drawing.Point -ArgumentList ($_.X + $bounds.Left), ($_.Y + $bounds.Top)
-  $left = [Math]::Min($script:start.X, $script:current.X) - $bounds.Left
-  $top = [Math]::Min($script:start.Y, $script:current.Y) - $bounds.Top
-  $width = [Math]::Abs($script:current.X - $script:start.X)
-  $height = [Math]::Abs($script:current.Y - $script:start.Y)
-  $newRect = New-Object System.Drawing.Rectangle -ArgumentList ([int]$left - 4), ([int]$top - 4), ([int]$width + 8), ([int]$height + 8)
-  if ($oldRect -ne $null) {
-    $form.Invalidate([System.Drawing.Rectangle]::Union($oldRect, $newRect))
-  } else {
-    $form.Invalidate($newRect)
-  }
-  $script:lastRect = $newRect
-})
-$form.Add_MouseUp({
-  if ($script:start -eq $null) { return }
-  if ($_.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
-  $end = New-Object System.Drawing.Point -ArgumentList ($_.X + $bounds.Left), ($_.Y + $bounds.Top)
-  $x = [Math]::Min($script:start.X, $end.X)
-  $y = [Math]::Min($script:start.Y, $end.Y)
-  $w = [Math]::Abs($end.X - $script:start.X)
-  $h = [Math]::Abs($end.Y - $script:start.Y)
-  if ($w -ge 8 -and $h -ge 8) {
-    $script:result = @{ x = $x; y = $y; width = $w; height = $h } | ConvertTo-Json -Compress
-  } else {
-    $script:result = 'cancel'
-  }
-  $form.Close()
-})
-$form.Add_Paint({
-  if ($script:start -eq $null -or $script:current -eq $null) { return }
-  $left = [Math]::Min($script:start.X, $script:current.X) - $bounds.Left
-  $top = [Math]::Min($script:start.Y, $script:current.Y) - $bounds.Top
-  $width = [Math]::Abs($script:current.X - $script:start.X)
-  $height = [Math]::Abs($script:current.Y - $script:start.Y)
-  if ($width -le 0 -or $height -le 0) { return }
-  $selection = New-Object System.Drawing.Rectangle -ArgumentList $left, $top, $width, $height
-  $brush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(90, 83, 199, 255))
-  $pen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255, 65, 214, 195), 2)
-  $_.Graphics.FillRectangle($brush, $selection)
-  $_.Graphics.DrawRectangle($pen, $selection)
-  $brush.Dispose()
-  $pen.Dispose()
-})
-$form.Add_Shown({ $form.Activate(); $form.Focus() })
-[void]$form.ShowDialog()
-if ($script:result -and $script:result -ne 'cancel') { Write-Output $script:result }
-"#;
-
-    let output = hidden_command("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-STA",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            script,
-        ])
-        .output()
-        .map_err(|error| format!("Region selector failed: {}", error))?;
-    if !output.status.success() {
-        return Err(format!(
-            "Region selector failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if text.is_empty() {
-        return Ok(None);
-    }
-    serde_json::from_str::<RecordingRegion>(&text)
-        .map(Some)
-        .map_err(|error| format!("Region selector returned invalid data: {}", error))
+    Err("Area recording requires Windows or macOS.".into())
 }
 
 #[cfg(target_os = "macos")]
@@ -2140,6 +2122,23 @@ fn benchmark_encoders_sync(request: ExportRequest, control: &ExportControl) -> R
     Ok(results)
 }
 
+#[cfg(windows)]
+mod recording_picker;
+#[cfg(windows)]
+mod sources;
+
+#[cfg(windows)]
+#[tauri::command]
+async fn recording_sources() -> Result<Vec<sources::Source>, String> {
+    tauri::async_runtime::spawn_blocking(sources::sources).await.map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn recording_preview(hwnd: usize, pid: u32, region: sources::Region) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || sources::preview(hwnd, pid, region)).await.map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn start_recording(
     request: RecordingRequest,
@@ -2155,58 +2154,63 @@ fn start_recording(
     }
 
     let active = spawn_recording(request, &app)?;
-    let path = active.path.clone();
+    let encoder = if active.nvenc { "NVENC" } else { "x264" };
     *recording = Some(active);
-    Ok(path.to_string_lossy().to_string())
+    Ok(encoder.into())
 }
 
 fn spawn_recording(request: RecordingRequest, app: &tauri::AppHandle) -> Result<ActiveRecording, String> {
     let mut active = start_capture(&request)?;
     let width = make_even(request.width).max(2);
     let height = make_even(request.height).max(2);
-    active.overlay_child =
-        start_recording_overlay(app, std::process::id(), request.x, request.y, width, height).ok();
+    if request.hwnd == 0 && !request.full_screen {
+        active.overlay_child =
+            start_recording_overlay(app, std::process::id(), request.x, request.y, width, height).ok();
+    }
+    set_recording_indicator(app, true);
     Ok(active)
 }
 
 /// Starts the screen recorder and the system-audio capture that goes with it.
 fn start_capture(request: &RecordingRequest) -> Result<ActiveRecording, String> {
-    let path = media_root()?.join(format!("recording-{}.mp4", timestamp()));
+    let nvenc = cfg!(windows)
+        && (request.hwnd != 0 || request.settings.capture_backend == CaptureBackend::DesktopDuplication);
+    start_capture_with_encoder(request, nvenc)
+}
+
+fn capture_encoder_args(nvenc: bool) -> Vec<String> {
+    let options = if nvenc {
+        // Keep D3D11 textures on the capture device. No lookahead or frame reordering.
+        "-c:v h264_nvenc -preset p3 -tune ll -rc constqp -qp 17 -bf 0"
+    } else {
+        "-c:v libx264 -preset ultrafast -crf 12 -pix_fmt yuv420p -tune zerolatency"
+    };
+    options.split_whitespace().map(String::from).collect()
+}
+
+fn start_capture_with_encoder(request: &RecordingRequest, nvenc: bool) -> Result<ActiveRecording, String> {
     let width = make_even(request.width).max(2);
     let height = make_even(request.height).max(2);
-    let mut args = vec![
-        "-hide_banner".to_string(),
-        "-stats_period".to_string(),
-        "0.1".to_string(),
-        "-y".to_string(),
-    ];
-    args.extend(recording_input_args(request, width, height)?);
-
+    let mut args = vec!["-hide_banner".into(), "-stats_period".into(), "0.1".into(), "-y".into()];
+    args.extend(recording_input_args(request, width, height, nvenc)?);
     let fps = request.settings.frame_rate.clamp(5, 60);
-    let gop = fps.saturating_mul(2).to_string();
-
-    args.push("-an".to_string());
-
-    args.extend([
-        "-c:v".to_string(),
-        "libx264".to_string(),
-        "-preset".to_string(),
-        "ultrafast".to_string(),
-        "-crf".to_string(),
-        "12".to_string(),
-        "-pix_fmt".to_string(),
-        "yuv420p".to_string(),
-        "-tune".to_string(),
-        "zerolatency".to_string(),
-        "-g".to_string(),
-        gop,
-        path.to_string_lossy().to_string(),
-    ]);
+    args.push("-an".into());
+    args.extend(capture_encoder_args(nvenc));
+    // Bound how far the viewer must decode after a random timeline seek.
+    let keyframe_interval = if cfg!(windows) { fps.div_ceil(2) } else { fps * 2 };
+    #[allow(unused_mut)]
+    let mut take = recovery::Take::create(&media_root()?)?;
+    args.extend(["-g".into(), keyframe_interval.to_string()]);
+    args.extend(recovery::VIDEO_FLAGS.map(str::to_owned));
+    args.push(take.video().to_string_lossy().into_owned());
 
     // Make audio readiness part of recording startup. This both guarantees that
     // every master has audio and gives muxing/live encoding a measured lead to trim.
-    let mut audio = start_loopback_recording(&request.settings.ffmpeg_path)
-        .map_err(|error| format!("Could not start system audio capture: {}", error))?;
+    let mut audio = start_loopback_recording(&request.settings.ffmpeg_path, &take.folder)
+        .map_err(|error| {
+            let _ = take.discard();
+            format!("Could not start system audio capture: {error}")
+        })?;
     let mut command = hidden_command(&request.settings.ffmpeg_path);
     let mut child = match command
         .args(args)
@@ -2216,12 +2220,19 @@ fn start_capture(request: &RecordingRequest) -> Result<ActiveRecording, String> 
     {
         Ok(child) => child,
         Err(error) => {
-            if let Ok(Some(audio_out)) = stop_loopback_recording(Some(audio)) {
-                let _ = fs::remove_file(audio_out.path());
-            }
+            let _ = stop_loopback_recording(Some(audio));
+            let _ = take.discard();
             return Err(format!("Could not start FFmpeg: {}", error));
         }
     };
+    #[cfg(windows)]
+    if let Err(error) = take.track(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stop_loopback_recording(Some(audio));
+        let _ = take.discard();
+        return Err(format!("Could not attach the recording process: {error}"));
+    }
     let video_started_at = Instant::now();
     let audio_lead_seconds = video_started_at
         .checked_duration_since(audio.started_at)
@@ -2244,7 +2255,14 @@ fn start_capture(request: &RecordingRequest) -> Result<ActiveRecording, String> 
         }
     };
     #[cfg(not(windows))]
-    let on_first_frame = |_: Option<Instant>| {};
+    let on_first_frame = {
+        let trim = take.folder.join("trim.txt");
+        let started = audio.started_at;
+        move |at| {
+            let lead = audio_lead_from_first_frame(at, started, audio_lead_seconds);
+            let _ = fs::write(trim, lead.to_string());
+        }
+    };
     let log = match child.stderr.take() {
         Some(stderr) => Some(watch_recording_log(stderr, on_first_frame)),
         None => {
@@ -2254,26 +2272,40 @@ fn start_capture(request: &RecordingRequest) -> Result<ActiveRecording, String> 
     };
     let audio = Some(audio);
 
-    thread::sleep(Duration::from_millis(250));
+    // Catch driver/session failures before reporting a successful hardware start.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(if nvenc { 1200 } else { 250 }) {
+        if log.as_ref().is_some_and(|l| l.saw_frame.load(Ordering::SeqCst))
+            || child.try_wait().ok().flatten().is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
     if child
         .try_wait()
         .map_err(|error| error.to_string())?
         .is_some()
     {
-        if let Ok(Some(audio_out)) = stop_loopback_recording(audio) {
-            let _ = fs::remove_file(audio_out.path());
-        }
+        let _ = stop_loopback_recording(audio);
         let stderr = log.map(RecordingLog::finish).unwrap_or_default().text;
+        if !fs::metadata(take.video()).is_ok_and(|f| f.len() > 0) {
+            let _ = take.discard();
+        }
+        if nvenc && stderr.to_lowercase().contains("nvenc") {
+            log::warn!("NVENC unavailable, retrying with x264: {stderr}");
+            return start_capture_with_encoder(request, false);
+        }
         return Err(format!("Recording failed to start: {}", stderr.trim()));
     }
 
     Ok(ActiveRecording {
+        nvenc,
         child,
         overlay_child: None,
         audio,
         audio_lead_seconds,
         log,
-        path,
+        take,
     })
 }
 
@@ -2291,6 +2323,7 @@ fn recording_input_args(
     request: &RecordingRequest,
     _width: u32,
     _height: u32,
+    _nvenc: bool,
 ) -> Result<Vec<String>, String> {
     avfoundation_input_args(request, request.settings.frame_rate.clamp(5, 60))
 }
@@ -2300,8 +2333,21 @@ fn recording_input_args(
     request: &RecordingRequest,
     width: u32,
     height: u32,
+    nvenc: bool,
 ) -> Result<Vec<String>, String> {
     let fps = request.settings.frame_rate.clamp(5, 60);
+    let transfer = if nvenc { "" } else { ",hwdownload,format=bgra" };
+    #[cfg(windows)]
+    if request.hwnd != 0 {
+        if !sources::valid_window(request.hwnd, request.pid) {
+            return Err("The selected window closed or was minimized. Select it again.".into());
+        }
+        ensure_capture_filter(&request.settings.ffmpeg_path, "gfxcapture")?;
+        return Ok(vec![
+            "-filter_complex".into(),
+            format!("gfxcapture=hwnd={}:max_framerate={fps}:width=-2:height=-2:resize_mode=scale_aspect:display_border=1{transfer}", request.hwnd),
+        ]);
+    }
     match request.settings.capture_backend {
         CaptureBackend::Gdi => Ok(vec![
             "-f".into(),
@@ -2318,7 +2364,7 @@ fn recording_input_args(
             "desktop".into(),
         ]),
         CaptureBackend::DesktopDuplication => {
-            ensure_desktop_duplication_supported(&request.settings.ffmpeg_path)?;
+            ensure_capture_filter(&request.settings.ffmpeg_path, "ddagrab")?;
             let displays = desktop_duplication_displays()?;
             let (output_idx, offset_x, offset_y) = select_desktop_duplication_display(
                 request.x,
@@ -2330,7 +2376,7 @@ fn recording_input_args(
             Ok(vec![
                 "-filter_complex".into(),
                 format!(
-                    "ddagrab=output_idx={output_idx}:framerate={fps}:video_size={width}x{height}:offset_x={offset_x}:offset_y={offset_y},hwdownload,format=bgra"
+                    "ddagrab=output_idx={output_idx}:framerate={fps}:video_size={width}x{height}:offset_x={offset_x}:offset_y={offset_y}{transfer}"
                 ),
             ])
         }
@@ -2338,18 +2384,20 @@ fn recording_input_args(
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-fn ensure_desktop_duplication_supported(ffmpeg_path: &str) -> Result<(), String> {
+fn ensure_capture_filter(ffmpeg_path: &str, filter: &str) -> Result<(), String> {
     let output = hidden_command(ffmpeg_path)
-        .args(["-hide_banner", "-h", "filter=ddagrab"])
+        .args(["-hide_banner", "-h", &format!("filter={filter}")])
         .output()
-        .map_err(|error| format!("Could not check FFmpeg Desktop Duplication support: {error}"))?;
+        .map_err(|error| format!("Could not check FFmpeg capture support: {error}"))?;
     let help = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    if output.status.success() && help.contains("Filter ddagrab") {
+    if output.status.success() && help.contains(&format!("Filter {filter}")) {
         Ok(())
+    } else if filter == "gfxcapture" {
+        Err("Application recording needs FFmpeg with gfxcapture. Select FFmpeg 8.1 or later in Settings, or choose Entire Screen or Area.".into())
     } else {
         Err("This FFmpeg build does not support Desktop Duplication (ddagrab). Choose GDI in Capture Method or select a newer FFmpeg build.".to_string())
     }
@@ -2606,7 +2654,15 @@ fn macos_capture_screens() -> Result<Vec<MacCaptureScreen>, String> {
 }
 
 #[tauri::command]
+fn recording_ended(state: State<'_, AppState>) -> bool {
+    state.recording.lock().ok().and_then(|mut guard| {
+        guard.as_mut()?.child.try_wait().ok().flatten()
+    }).is_some()
+}
+
+#[tauri::command]
 async fn stop_recording(
+    app: tauri::AppHandle,
     settings: AppSettings,
     state: State<'_, AppState>,
 ) -> Result<VideoInfo, String> {
@@ -2620,6 +2676,7 @@ async fn stop_recording(
         };
         recording
     };
+    set_recording_indicator(&app, false);
     tauri::async_runtime::spawn_blocking(move || stop_recording_sync(recording, settings))
         .await
         .map_err(|error| format!("Stop recording worker failed: {error}"))?
@@ -2652,7 +2709,7 @@ fn stop_recording_sync(
         saw_frame
             .as_ref()
             .is_some_and(|seen| seen.load(Ordering::SeqCst))
-            || fs::metadata(&recording.path).is_ok_and(|file| file.len() > 0)
+            || fs::metadata(recording.take.video()).is_ok_and(|file| file.len() > 0)
     };
     let exit = wait_for_recorder_exit(
         &mut recording.child,
@@ -2661,8 +2718,8 @@ fn stop_recording_sync(
     );
     // Reading the log to its end also hands the audio its start position if a
     // very short recording has not done so yet, so do it before audio stops.
-    let log = match (&exit, recording.log.take()) {
-        (Ok(_), Some(log)) => log.finish(),
+    let log = match recording.log.take() {
+        Some(log) if exit.is_ok() || recording.child.try_wait().ok().flatten().is_some() => log.finish(),
         _ => RecordingLogOutput::default(),
     };
     #[cfg(not(target_os = "macos"))]
@@ -2672,33 +2729,15 @@ fn stop_recording_sync(
     let status = match exit {
         Ok(Some(status)) => status,
         Ok(None) => {
-            if let Ok(Some(audio)) = audio_result {
-                let _ = fs::remove_file(audio.path());
-            }
-            if fs::metadata(&recording.path).is_ok_and(|file| file.len() == 0) {
-                let _ = fs::remove_file(&recording.path);
-            }
-            return Err(
-                "Nothing was recorded: the screen sent no picture. Is the display on?".to_string(),
-            );
+            let _ = recording.take.discard();
+            return Err("Nothing was recorded: the screen sent no picture. Is the display on?".into());
         }
-        Err(error) => {
-            if let Ok(Some(audio)) = audio_result {
-                let _ = fs::remove_file(audio.path());
-            }
-            return Err(error.to_string());
-        }
+        Err(error) => return Err(error.to_string()),
     };
     if !status.success() {
-        if let Ok(Some(audio)) = audio_result {
-            let _ = fs::remove_file(audio.path());
-        }
         return Err(format!("Recording failed: {}", log.text));
     }
     if let Some(error) = stop_signal_error {
-        if let Ok(Some(audio)) = audio_result {
-            let _ = fs::remove_file(audio.path());
-        }
         return Err(error);
     }
     // AVFoundation takes most of a second to deliver its first frame. Its
@@ -2714,17 +2753,11 @@ fn stop_recording_sync(
     let audio_lead_seconds = audio_started_at.map_or(recording.audio_lead_seconds, |started_at| {
         audio_lead_from_first_frame(log.first_frame_at, started_at, recording.audio_lead_seconds)
     });
-    if let Some(audio) = audio_result? {
-        mux_recording_audio(
-            &settings.ffmpeg_path,
-            &recording.path,
-            &audio,
-            audio_lead_seconds,
-        )?;
+    let audio = audio_result?;
+    if let Some(LoopbackAudio::Wav(_, delay)) = &audio {
+        let _ = fs::write(recording.take.folder.join("trim.txt"), (audio_lead_seconds - delay).to_string());
     }
-
-    probe_video_file(&settings, &recording.path, &recording.path)?
-        .ok_or_else(|| "Recording did not produce a usable video stream.".to_string())
+    recording.take.publish(&settings, audio.as_ref(), audio_lead_seconds, false)
 }
 
 #[tauri::command]
@@ -2737,6 +2770,10 @@ fn reset_recording(
         .recording
         .lock()
         .map_err(|_| "Recording lock failed.".to_string())?;
+    if guard.is_none() {
+        return Err("No recording is running.".into());
+    }
+    set_recording_indicator(&app, false);
     if let Some(mut recording) = guard.take() {
         // The take being replaced is thrown away, so FFmpeg is ended rather
         // than asked to finish a file nobody will open.
@@ -2744,9 +2781,9 @@ fn reset_recording(
     }
 
     let active = spawn_recording(request, &app)?;
-    let path = active.path.clone();
+    let encoder = if active.nvenc { "NVENC" } else { "x264" };
     *guard = Some(active);
-    Ok(path.to_string_lossy().to_string())
+    Ok(encoder.into())
 }
 
 #[tauri::command]
@@ -2892,7 +2929,7 @@ fn probe_video_file_with_control(
     }))
 }
 
-fn is_browser_safe_playback(settings: &AppSettings, media_path: &Path) -> Result<bool, String> {
+fn is_browser_safe_playback(settings: &AppSettings, media_path: &Path, control: &export_job::ProcessControl) -> Result<bool, String> {
     let extension = media_path
         .extension()
         .and_then(|value| value.to_str())
@@ -2903,7 +2940,7 @@ fn is_browser_safe_playback(settings: &AppSettings, media_path: &Path) -> Result
     }
 
     let ffprobe = sibling_tool(&settings.ffmpeg_path, FFPROBE);
-    let output = hidden_command(&ffprobe)
+    let output = control.output(hidden_command(&ffprobe)
         .args([
             "-v",
             "error",
@@ -2914,9 +2951,7 @@ fn is_browser_safe_playback(settings: &AppSettings, media_path: &Path) -> Result
             "-of",
             "default=noprint_wrappers=1",
             &media_path.to_string_lossy(),
-        ])
-        .output()
-        .map_err(|error| error.to_string())?;
+        ]), "Could not probe playback format")?;
     if !output.status.success() {
         return Ok(false);
     }
@@ -2971,6 +3006,11 @@ fn settings_path() -> Result<PathBuf, String> {
 }
 
 fn app_root() -> Result<PathBuf, String> {
+    // Keep preview and settings fixtures out of the running user's profile.
+    #[cfg(test)]
+    if let Some(root) = std::env::var_os("QUICKCLIPPER_TEST_MEDIA") {
+        return Ok(PathBuf::from(root));
+    }
     let path = dirs::data_local_dir()
         .ok_or_else(|| "Could not resolve local app data directory.".to_string())?
         .join("QuickClipper");
@@ -2979,6 +3019,11 @@ fn app_root() -> Result<PathBuf, String> {
 }
 
 fn media_root() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    let path = std::env::var_os("QUICKCLIPPER_TEST_MEDIA")
+        .map(PathBuf::from)
+        .unwrap_or(app_root()?.join("Media"));
+    #[cfg(not(test))]
     let path = app_root()?.join("Media");
     fs::create_dir_all(&path).map_err(|error| error.to_string())?;
     Ok(path)
@@ -3097,18 +3142,28 @@ fn resolve_program(program: &str) -> PathBuf {
 
 #[cfg(not(target_os = "macos"))]
 fn resolve_program(program: &str) -> PathBuf {
+    #[cfg(windows)]
+    if matches!(program, "ffmpeg" | "ffprobe" | "ffprobe.exe") {
+        if let Ok(exe) = std::env::current_exe() {
+            let bundled = exe.with_file_name(program).with_extension("exe");
+            if bundled.is_file() {
+                return bundled;
+            }
+        }
+    }
     PathBuf::from(program)
 }
 
 #[cfg(windows)]
-fn start_loopback_recording(ffmpeg_path: &str) -> Result<LoopbackRecording, String> {
+fn start_loopback_recording(ffmpeg_path: &str, folder: &Path) -> Result<LoopbackRecording, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop);
     let ffmpeg_path = ffmpeg_path.to_string();
+    let folder = folder.to_owned();
     let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
     let (lead_sender, lead_receiver) = mpsc::sync_channel(1);
     let thread = thread::spawn(move || {
-        capture_loopback_to_audio(worker_stop, ffmpeg_path, lead_receiver, ready_sender)
+        capture_loopback_to_audio(worker_stop, ffmpeg_path, folder, lead_receiver, ready_sender)
     });
     match ready_receiver.recv_timeout(Duration::from_secs(3)) {
         Ok(Ok(started_at)) => Ok(LoopbackRecording {
@@ -3130,10 +3185,10 @@ fn start_loopback_recording(ffmpeg_path: &str) -> Result<LoopbackRecording, Stri
 }
 
 #[cfg(target_os = "macos")]
-fn start_loopback_recording(_ffmpeg_path: &str) -> Result<LoopbackRecording, String> {
+fn start_loopback_recording(_ffmpeg_path: &str, folder: &Path) -> Result<LoopbackRecording, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop);
-    let path = std::env::temp_dir().join(format!("quickclipper-audio-{}.wav", timestamp()));
+    let path = folder.join("audio.wav");
     let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
     let thread = thread::spawn(move || capture_loopback_to_wav(worker_stop, path, ready_sender));
     match ready_receiver.recv_timeout(Duration::from_secs(3)) {
@@ -3155,7 +3210,7 @@ fn start_loopback_recording(_ffmpeg_path: &str) -> Result<LoopbackRecording, Str
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn start_loopback_recording(_ffmpeg_path: &str) -> Result<LoopbackRecording, String> {
+fn start_loopback_recording(_ffmpeg_path: &str, _folder: &Path) -> Result<LoopbackRecording, String> {
     Err("System audio capture is only available on Windows and macOS.".to_string())
 }
 
@@ -3291,17 +3346,18 @@ impl LiveAudioSink {
     /// Called before capture starts, so starting the encoder cannot stall it.
     fn open(
         ffmpeg_path: &str,
+        folder: &Path,
         pcm_format: Option<&str>,
         sample_rate: u32,
         channels: u16,
         format_bytes: &[u8],
     ) -> Result<Self, String> {
         if let Some(sink) = pcm_format
-            .and_then(|format| Self::open_live_aac(ffmpeg_path, format, sample_rate, channels))
+            .and_then(|format| Self::open_live_aac(ffmpeg_path, folder, format, sample_rate, channels))
         {
             return Ok(sink);
         }
-        let path = std::env::temp_dir().join(format!("quickclipper-audio-{}.wav", timestamp()));
+        let path = folder.join("audio.wav");
         let mut file = fs::File::create(&path).map_err(|error| error.to_string())?;
         write_wave_header(&mut file, format_bytes, 0)?;
         Ok(Self::Wav {
@@ -3314,11 +3370,12 @@ impl LiveAudioSink {
 
     fn open_live_aac(
         ffmpeg_path: &str,
+        folder: &Path,
         pcm_format: &str,
         sample_rate: u32,
         channels: u16,
     ) -> Option<Self> {
-        let path = std::env::temp_dir().join(format!("quickclipper-audio-{}.m4a", timestamp()));
+        let path = folder.join("audio.m4a");
         let mut child = hidden_command(ffmpeg_path)
             .args([
                 "-hide_banner",
@@ -3327,6 +3384,10 @@ impl LiveAudioSink {
                 "-y",
                 "-f",
                 pcm_format,
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "1",
                 "-ar",
                 &sample_rate.to_string(),
                 "-ac",
@@ -3337,8 +3398,9 @@ impl LiveAudioSink {
                 "aac",
                 "-b:a",
                 "320k",
-                &path.to_string_lossy(),
             ])
+            .args(recovery::AUDIO_FLAGS)
+            .arg(&path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -3387,8 +3449,10 @@ impl LiveAudioSink {
         let (pending, drop_bytes_remaining) = match self {
             Self::Wav {
                 playout_delay_seconds: stored,
+                path,
                 ..
             } => {
+                let _ = fs::write(path.with_file_name("trim.txt"), (lead_seconds - playout_delay_seconds).to_string());
                 *stored = playout_delay_seconds;
                 return;
             }
@@ -3503,6 +3567,9 @@ impl LiveAudioSink {
                     && fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0) > 64;
                 if usable {
                     Ok(Some(LoopbackAudio::Aac(path)))
+                } else if bytes_sent > 0 && fs::metadata(&path).is_ok_and(|f| f.len() > 64) {
+                    // The encoder may have completed some fragments before it failed.
+                    Err("Audio encoding stopped early. Check Recover in the Media Pool.".into())
                 } else {
                     let _ = fs::remove_file(&path);
                     Ok(None)
@@ -3530,6 +3597,7 @@ impl LiveAudioSink {
 fn capture_loopback_to_audio(
     stop: Arc<AtomicBool>,
     ffmpeg_path: String,
+    folder: PathBuf,
     lead_receiver: mpsc::Receiver<f64>,
     ready_sender: mpsc::SyncSender<Result<Instant, String>>,
 ) -> Result<Option<LoopbackAudio>, String> {
@@ -3626,6 +3694,7 @@ fn capture_loopback_to_audio(
             let pcm_format = wasapi_pcm_format(&format, &format_bytes);
             let mut sink = LiveAudioSink::open(
                 &ffmpeg_path,
+                &folder,
                 pcm_format,
                 format.nSamplesPerSec,
                 format.nChannels,
@@ -4120,98 +4189,6 @@ fn finalize_wave_header(file: &mut fs::File, data_bytes: u32) -> Result<(), Stri
     Ok(())
 }
 
-fn replace_file(source: &Path, destination: &Path) -> Result<(), String> {
-    if destination.exists() {
-        let _ = fs::remove_file(destination);
-    }
-    if fs::rename(source, destination).is_ok() {
-        return Ok(());
-    }
-    fs::copy(source, destination).map_err(|error| error.to_string())?;
-    let _ = fs::remove_file(source);
-    Ok(())
-}
-
-fn mux_recording_audio(
-    ffmpeg_path: &str,
-    video_path: &Path,
-    audio: &LoopbackAudio,
-    audio_lead_seconds: f64,
-) -> Result<(), String> {
-    let audio_path = audio.path();
-    if fs::metadata(audio_path)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0)
-        <= 64
-    {
-        let _ = fs::remove_file(audio_path);
-        return Ok(());
-    }
-    let muxed = video_path.with_file_name(format!("quickclipper-muxed-{}.mp4", timestamp()));
-    let mut args = vec![
-        "-hide_banner".to_string(),
-        "-y".to_string(),
-        "-i".to_string(),
-        video_path.to_string_lossy().to_string(),
-    ];
-    match audio {
-        LoopbackAudio::Aac(_) => {
-            // Audio was already lead-trimmed and encoded to 320k AAC while recording.
-            args.extend([
-                "-i".to_string(),
-                audio_path.to_string_lossy().to_string(),
-                "-map".to_string(),
-                "0:v:0".to_string(),
-                "-map".to_string(),
-                "1:a:0".to_string(),
-                "-c:v".to_string(),
-                "copy".to_string(),
-                "-c:a".to_string(),
-                "copy".to_string(),
-                "-shortest".to_string(),
-                "-avoid_negative_ts".to_string(),
-                "make_zero".to_string(),
-                "-movflags".to_string(),
-                "+faststart".to_string(),
-                muxed.to_string_lossy().to_string(),
-            ]);
-        }
-        LoopbackAudio::Wav(_, playout_delay_seconds) => {
-            let skip_seconds = audio_lead_seconds - playout_delay_seconds;
-            if skip_seconds > 0.000_5 {
-                args.extend(["-ss".to_string(), seconds(skip_seconds)]);
-            }
-            args.extend([
-                "-i".to_string(),
-                audio_path.to_string_lossy().to_string(),
-                "-map".to_string(),
-                "0:v:0".to_string(),
-                "-map".to_string(),
-                "1:a:0".to_string(),
-                "-c:v".to_string(),
-                "copy".to_string(),
-                "-c:a".to_string(),
-                "aac".to_string(),
-                "-b:a".to_string(),
-                "320k".to_string(),
-                "-af".to_string(),
-                "apad".to_string(),
-                "-shortest".to_string(),
-                "-avoid_negative_ts".to_string(),
-                "make_zero".to_string(),
-                "-movflags".to_string(),
-                "+faststart".to_string(),
-                muxed.to_string_lossy().to_string(),
-            ]);
-        }
-    }
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_command(ffmpeg_path, &refs, "Audio mux failed")?;
-    replace_file(&muxed, video_path)?;
-    let _ = fs::remove_file(audio_path);
-    Ok(())
-}
-
 #[cfg(not(target_os = "macos"))]
 fn start_recording_overlay(
     _app: &tauri::AppHandle,
@@ -4413,16 +4390,21 @@ fn stop_recording_overlay(overlay: &mut Option<RecordingOverlay>) {
     }
 }
 
-fn terminate_active_recording(recording: &mut ActiveRecording) {
+fn interrupt_recording(recording: &mut ActiveRecording) {
     stop_recording_overlay(&mut recording.overlay_child);
-    // AppState is dropped during application shutdown. Do not leave FFmpeg or
-    // the loopback capture thread running after the UI process has exited.
     let _ = recording.child.kill();
     let _ = recording.child.wait();
-    if let Ok(Some(audio)) = stop_loopback_recording(recording.audio.take()) {
-        let _ = fs::remove_file(audio.path());
+    if let Some(log) = recording.log.take() {
+        let _ = log.finish();
     }
-    let _ = fs::remove_file(&recording.path);
+    let _ = stop_loopback_recording(recording.audio.take());
+}
+
+fn terminate_active_recording(recording: &mut ActiveRecording) {
+    interrupt_recording(recording);
+    if let Err(error) = recording.take.discard() {
+        log::warn!("Could not remove discarded recording: {error}");
+    }
 }
 
 fn run_command(exe: &str, args: &[&str], label: &str) -> Result<(), String> {
@@ -4887,6 +4869,28 @@ fn timestamp() -> String {
     Local::now().format("%Y%m%d-%H%M%S").to_string()
 }
 
+fn set_recording_indicator(app: &tauri::AppHandle, recording: bool) {
+    let Some(tray) = app.tray_by_id("quickclipper") else { return };
+    let _ = tray.set_tooltip(Some(if recording { "QuickClipper - Recording" } else { "QuickClipper" }));
+    #[cfg(windows)]
+    if recording {
+        // A static tray light stays out of the recorded desktop and needs no repaint timer.
+        let mut pixels = vec![0u8; 32 * 32 * 4];
+        for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            let x = (i % 32) as i32 - 16;
+            let y = (i / 32) as i32 - 16;
+            match x * x + y * y {
+                0..=144 => pixel.copy_from_slice(&[236, 53, 65, 255]),
+                145..=196 => pixel.copy_from_slice(&[255; 4]),
+                _ => {}
+            }
+        }
+        let _ = tray.set_icon(Some(tauri::image::Image::new_owned(pixels, 32, 32)));
+    } else {
+        let _ = tray.set_icon(app.default_window_icon().cloned());
+    }
+}
+
 fn create_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let open = MenuItem::with_id(app, "open", "Open QuickClipper", true, None::<&str>)?;
     let record = MenuItem::with_id(app, "record", "Record / Stop", true, None::<&str>)?;
@@ -4908,7 +4912,14 @@ fn create_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         "reset" => {
             let _ = app.emit("tray-record-reset", ());
         }
-        "quit" => app.exit(0),
+        "quit" => {
+            // Stop normally so the take is available in the editor immediately.
+            if app.state::<AppState>().recording.lock().is_ok_and(|guard| guard.is_some()) {
+                let _ = app.emit("tray-record-toggle", ());
+            } else {
+                app.exit(0);
+            }
+        }
         _ => {}
     })
     .on_tray_icon_event(|tray, event| {
@@ -4994,6 +5005,11 @@ fn focus_webview_window(window: &tauri::WebviewWindow) -> Result<(), String> {
     thread::sleep(Duration::from_millis(80));
     let _ = window.set_always_on_top(false);
     window.set_focus().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn hide_for_capture(app: tauri::AppHandle) -> Result<(), String> {
+    app.get_webview_window("main").ok_or("Missing editor")?.hide().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -5123,6 +5139,7 @@ mod canvas_acceptance_tests;
 #[cfg(test)]
 mod export_capture_tests;
 
+
 pub fn run() {
     // A second copy (for example one started by a login item and another by
     // "Open at login") would register the hotkeys again, so both would react
@@ -5137,6 +5154,7 @@ pub fn run() {
         second_instance_launched(app, args)
     }));
     builder
+        .manage(PreviewJobs::default())
         .manage(AppState {
             recording: Mutex::new(None),
             exports: ExportJobs::default(),
@@ -5155,6 +5173,11 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            #[cfg(windows)]
+            app.manage(recording_picker::PickerState::default());
+            app.manage(hotkeys::Hotkeys::default());
+            let shortcuts = load_settings().unwrap_or_default();
+            hotkeys::configure(app.handle(), &shortcuts, None::<fn() -> Result<(), String>>)?;
             create_tray(app)?;
             prune_preview_cache();
             // On macOS QuickClipper is a menu-bar app: no Dock icon, and it
@@ -5194,9 +5217,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             load_settings,
             save_settings,
+            hotkeys::hotkey_status,
             set_start_at_login,
             open_video_dialog,
             open_video_path,
+            preview::begin_preview,
             prepare_preview_cache,
             prepare_playback_source,
             extract_exact_frame,
@@ -5212,9 +5237,22 @@ pub fn run() {
             cancel_export,
             copy_video_frame,
             benchmark_encoders,
+            #[cfg(windows)]
+            recording_picker::open_recording_picker,
+            #[cfg(windows)]
+            recording_picker::finish_recording_picker,
+            #[cfg(windows)]
+            recording_sources,
+            #[cfg(windows)]
+            recording_preview,
+            recovery::interrupted_recordings,
+            recovery::recover_recording,
+            recovery::discard_recording,
             start_recording,
+            recording_ended,
             stop_recording,
             reset_recording,
+            hide_for_capture,
             focus_main_window,
             copy_file_to_clipboard,
             reveal_path
@@ -5253,6 +5291,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn waveform_preserves_peaks_across_every_pipe_split_and_final_partial_peak() {
+        let samples = [0.3_f32, -1.2, 1.4, -0.1, -0.8, -0.4, 0.7, 0.2];
+        let pcm: Vec<u8> = samples.into_iter().flat_map(f32::to_le_bytes).collect();
+        for split in 0..=pcm.len() {
+            let (first, second) = pcm.split_at(split);
+            let peaks = read_waveform_peaks(first.chain(second), 3).unwrap();
+            assert_eq!(peaks.minimums, [-1.0, -0.8, 0.0], "split at {split}");
+            assert_eq!(peaks.maximums, [1.0, 0.0, 0.7], "split at {split}");
+        }
+    }
+
+    #[test]
+    fn waveform_has_no_extra_peak_for_empty_or_exactly_aligned_reads() {
+        let empty = read_waveform_peaks(std::io::empty(), 1).unwrap();
+        assert!(empty.minimums.is_empty() && empty.maximums.is_empty());
+        let pcm = vec![0u8; 64 * 1024];
+        let silence = read_waveform_peaks(pcm.as_slice(), 16_384).unwrap();
+        assert_eq!(silence.minimums, [0.0]);
+        assert_eq!(silence.maximums, [0.0]);
+    }
+
+    #[test]
     fn determine_audio_kbps_matches_profiles() {
         let mut settings = AppSettings::default();
         settings.size_cap_enabled = false;
@@ -5285,10 +5345,98 @@ mod tests {
     #[test]
     fn app_settings_deserializes_missing_audio_quality() {
         let json = r#"{"saveFolder":"C:\\","ffmpegPath":"ffmpeg","frameRate":30,"maxMegabytes":10.0,"sizeCapEnabled":true,"qualityTargetKbps":10000,"exportEncoderKey":"x264-medium","exportBitrateScale":1.0,"audioGainDb":0.0,"unsupportedEncoderKeys":[],"encoderBenchmarks":[],"includeVideo":true,"includeAudio":true,"audioDeviceName":"","startWithWindows":true,"startHiddenInTray":true,"recordHotkey":"Super+Shift+R","resetHotkey":"Super+Shift+4","githubRepositoryUrl":""}"#;
-        let settings: AppSettings = serde_json::from_str(json).expect("deserialize AppSettings");
+        let settings = parse_settings(json).expect("deserialize AppSettings");
+        #[cfg(windows)]
+        assert_eq!(settings.picker_hotkey, "Ctrl+Shift+3");
         assert_eq!(settings.audio_quality, "best");
         assert!(settings.best_audio);
         assert_eq!(settings.capture_backend, CaptureBackend::DesktopDuplication);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn upgrade_picker_defaults_without_overriding_custom_or_disabled_shortcuts() {
+        for json in [r#"{}"#, r#"{"pickerHotkey":"Super+Shift+3"}"#] {
+            let settings = parse_settings(json).unwrap();
+            assert_eq!(settings.picker_hotkey, "Ctrl+Shift+3");
+            assert_eq!(settings.alternate_picker_hotkey, "Win+Shift+3");
+        }
+        for key in ["", "Alt+Shift+P", "Ctrl+Shift+3"] {
+            let json = serde_json::json!({ "pickerHotkey": key }).to_string();
+            let settings = parse_settings(&json).unwrap();
+            assert_eq!(settings.picker_hotkey, key);
+            assert_eq!(settings.alternate_picker_hotkey, "");
+        }
+        let saved = r#"{"pickerHotkey":"Super+Shift+3","alternatePickerHotkey":""}"#;
+        let settings = parse_settings(saved).unwrap();
+        assert_eq!(settings.picker_hotkey, "Super+Shift+3");
+        assert_eq!(settings.alternate_picker_hotkey, "");
+    }
+
+    #[test]
+    fn capture_encoders_keep_high_quality_and_disable_reordering() {
+        let hardware = capture_encoder_args(true);
+        assert!(hardware.iter().any(|arg| arg == "h264_nvenc"));
+        assert!(hardware.windows(2).any(|pair| pair == ["-qp", "17"]));
+        assert!(hardware.windows(2).any(|pair| pair == ["-bf", "0"]));
+        assert!(!hardware.iter().any(|arg| arg == "-pix_fmt"));
+        assert!(capture_encoder_args(false).iter().any(|arg| arg == "libx264"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_application_never_falls_back_to_desktop_capture() {
+        let request: RecordingRequest = serde_json::from_value(serde_json::json!({
+            "x": 0, "y": 0, "width": 800, "height": 600,
+            "hwnd": 1, "pid": 0, "settings": {}
+        })).unwrap();
+        for hardware in [true, false] {
+            assert!(recording_input_args(&request, 800, 600, hardware)
+                .unwrap_err().contains("selected window"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires ffplay, gfxcapture, NVENC and an interactive desktop"]
+    fn record_selected_application_with_audio() {
+        let title = format!("QuickClipper-{}", Uuid::new_v4());
+        let mut player = Command::new("ffplay")
+            .args(["-v", "error", "-window_title", &title, "-autoexit",
+                "-f", "lavfi", "-i", "testsrc2=size=800x480:rate=30:duration=12"])
+            .spawn().unwrap();
+        let start = Instant::now();
+        let selected = loop {
+            let item = serde_json::to_value(sources::sources()).unwrap()
+                .as_array().unwrap().iter().find(|s| s["title"] == title).cloned();
+            if item.is_some() || start.elapsed() > Duration::from_secs(4) {
+                break item;
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        let mut source = selected.expect("test window did not appear");
+        let mut settings = AppSettings::default();
+        settings.ffmpeg_path = std::env::var("QUICKCLIPPER_TEST_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+        source["settings"] = serde_json::to_value(&settings).unwrap();
+        let request: RecordingRequest = serde_json::from_value(source.clone()).unwrap();
+        let picture = sources::preview(request.hwnd, request.pid, serde_json::from_value(source).unwrap());
+        assert!(picture.is_some());
+        let recording = start_capture(&request).unwrap();
+        let hardware = recording.nvenc;
+        thread::sleep(Duration::from_secs(2));
+        let _ = player.kill();
+        let _ = player.wait();
+        let info = stop_recording_sync(recording, settings).unwrap();
+        let path = PathBuf::from(&info.path);
+        let streams = hidden_command("ffprobe")
+            .args(["-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0"])
+            .arg(&path).output().unwrap();
+        let _ = fs::remove_file(path);
+        assert!(hardware);
+        assert_eq!((info.width, info.height), (800, 480));
+        assert!(info.duration_seconds > 1.5);
+        let codecs = String::from_utf8_lossy(&streams.stdout);
+        assert!(codecs.contains("h264") && codecs.contains("aac"), "{codecs}");
     }
 
     #[test]
@@ -5340,6 +5488,9 @@ mod tests {
         settings.ffmpeg_path = std::env::var("QUICKCLIPPER_TEST_FFMPEG")
             .unwrap_or_else(|_| "ffmpeg".to_string());
         let request = RecordingRequest {
+            full_screen: false,
+            hwnd: 0,
+            pid: 0,
             x: display.left + 20,
             y: display.top + 20,
             width: 320,
@@ -5347,7 +5498,7 @@ mod tests {
             settings: settings.clone(),
         };
         let mut args = vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into()];
-        args.extend(recording_input_args(&request, 320, 180).unwrap());
+        args.extend(recording_input_args(&request, 320, 180, false).unwrap());
         args.extend([
             "-t".into(),
             "1".into(),
@@ -5450,6 +5601,9 @@ mod tests {
         settings.frame_rate = 60;
         settings.capture_backend = backend;
         let request = RecordingRequest {
+            full_screen: false,
+            hwnd: 0,
+            pid: 0,
             x,
             y,
             width,
@@ -5646,6 +5800,9 @@ $form.Close()
         settings.frame_rate = 60;
         settings.capture_backend = backend;
         let request = RecordingRequest {
+            full_screen: false,
+            hwnd: 0,
+            pid: 0,
             x: display.left,
             y: display.top,
             width,
@@ -5750,7 +5907,8 @@ $form.Close()
             audio_client.Start().unwrap();
             (audio_client, render, format.nSamplesPerSec, format.nChannels as usize)
         };
-        let mut recording = start_loopback_recording("ffmpeg").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut recording = start_loopback_recording("ffmpeg", dir.path()).unwrap();
         // Long enough for the capture to learn its playout delay.
         thread::sleep(Duration::from_millis(2500));
         recording.lead_sender.take().unwrap().send(0.0).unwrap();
@@ -5852,6 +6010,9 @@ $form.Close()
             std::env::var("QUICKCLIPPER_TEST_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string());
         settings.frame_rate = 60;
         let request = RecordingRequest {
+            full_screen: false,
+            hwnd: 0,
+            pid: 0,
             x: display.left + 20,
             y: display.top + 20,
             width: 320,
@@ -5897,7 +6058,8 @@ $form.Close()
                 .unwrap()
         };
         let folder = tempfile::tempdir().unwrap();
-        let video = folder.path().join("video.mp4");
+        let take = recovery::Take::create(folder.path()).unwrap();
+        let video = take.video();
         run_command(
             "ffmpeg",
             &[
@@ -5920,7 +6082,7 @@ $form.Close()
         .unwrap();
 
         // As in spawn_recording: the audio runs first, then learns its lead.
-        let mut recording = start_loopback_recording("ffmpeg").unwrap();
+        let mut recording = start_loopback_recording("ffmpeg", &take.folder).unwrap();
         thread::sleep(Duration::from_millis(150));
         let lead = recording.started_at.elapsed().as_secs_f64();
         recording.lead_sender.take().unwrap().send(lead).unwrap();
@@ -5936,8 +6098,8 @@ $form.Close()
             captured - lead
         );
 
-        mux_recording_audio("ffmpeg", &video, &audio, lead).unwrap();
-        let muxed = probe(&video);
+        let info = take.publish(&AppSettings::default(), Some(&audio), lead, false).unwrap();
+        let muxed = probe(Path::new(&info.path));
         assert!(muxed.contains("codec_name=h264") && muxed.contains("codec_name=aac"), "{muxed}");
         assert!(muxed.contains("nb_frames=60"), "video frames were lost: {muxed}");
         assert!((duration(&muxed) - 2.0).abs() < 0.1, "{muxed}");
@@ -6004,6 +6166,9 @@ $form.Close()
         settings.ffmpeg_path = std::env::var("QUICKCLIPPER_TEST_FFMPEG")
             .unwrap_or_else(|_| "ffmpeg".to_string());
         let request = RecordingRequest {
+            full_screen: false,
+            hwnd: 0,
+            pid: 0,
             x: screen.bounds.left + 20,
             y: screen.bounds.top + 20,
             width: 320,
@@ -6011,7 +6176,7 @@ $form.Close()
             settings: settings.clone(),
         };
         let mut args = vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into()];
-        args.extend(recording_input_args(&request, 320, 180).unwrap());
+        args.extend(recording_input_args(&request, 320, 180, false).unwrap());
         args.extend([
             "-t".into(),
             "1".into(),
@@ -6037,7 +6202,8 @@ $form.Close()
     #[test]
     #[ignore = "records live system audio through ScreenCaptureKit"]
     fn screencapturekit_records_system_audio() {
-        let recording = start_loopback_recording("ffmpeg").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let recording = start_loopback_recording("ffmpeg", dir.path()).unwrap();
         let mut sound = Command::new("afplay")
             .arg("/System/Library/Sounds/Glass.aiff")
             .spawn()
@@ -6242,17 +6408,19 @@ $form.Close()
     #[test]
     fn stopping_a_recording_with_no_frames_fails_instead_of_waiting_forever() {
         let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("recording.mp4");
+        let take = recovery::Take::create(folder.path()).unwrap();
+        let path = take.video();
         fs::write(&path, b"").unwrap();
         let mut child = unresponsive_recorder(120);
         let log = watch_recording_log(child.stderr.take().unwrap(), |_| {});
         let recording = ActiveRecording {
+            nvenc: false,
             child,
             overlay_child: None,
             audio: None,
             audio_lead_seconds: 0.0,
             log: Some(log),
-            path: path.clone(),
+            take,
         };
         let asked_at = Instant::now();
         let stopped = stop_recording_sync(recording, AppSettings::default());
@@ -6273,6 +6441,9 @@ $form.Close()
         settings.ffmpeg_path =
             std::env::var("QUICKCLIPPER_TEST_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string());
         let request = RecordingRequest {
+            full_screen: false,
+            hwnd: 0,
+            pid: 0,
             x: display.left + 20,
             y: display.top + 20,
             width: 320,
@@ -6283,7 +6454,7 @@ $form.Close()
         thread::sleep(Duration::from_secs(1));
         terminate_active_recording(&mut recording);
         assert!(recording.child.try_wait().unwrap().is_some(), "FFmpeg is still running");
-        assert!(!recording.path.exists(), "the discarded recording was left behind");
+        assert!(!recording.take.video().exists(), "the discarded recording was left behind");
     }
 
     #[test]

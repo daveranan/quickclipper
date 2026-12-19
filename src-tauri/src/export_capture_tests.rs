@@ -289,6 +289,9 @@ fn probe_video_file_reads_stream_frame_rate() {
 
 #[test]
 fn exact_frame_and_screenshot_select_active_frame_without_jumping_ahead() {
+    let jobs = PreviewJobs::default();
+    jobs.begin("clip".into()).unwrap();
+    let preview = jobs.get("clip").unwrap();
     if !ffmpeg_available() {
         eprintln!("ffmpeg unavailable; skipping active-frame accuracy check");
         return;
@@ -349,7 +352,7 @@ fn exact_frame_and_screenshot_select_active_frame_without_jumping_ahead() {
 
     for (index, (time, expected)) in cases.iter().enumerate() {
         let exact_jpg = folder.path().join(format!("exact-{index}.jpg"));
-        extract_exact_frame_to_path(&source.to_string_lossy(), *time, &exact_jpg, &settings)
+        extract_exact_frame_to_path(&source.to_string_lossy(), *time, &exact_jpg, &settings, &preview)
             .unwrap();
         let png_output = hidden_command(&settings.ffmpeg_path)
             .args([
@@ -388,7 +391,7 @@ fn exact_frame_and_screenshot_select_active_frame_without_jumping_ahead() {
         );
     }
 
-    let cache = prepare_preview_cache_sync(source.to_string_lossy().to_string(), 2, 1.0, settings.clone()).unwrap();
+    let cache = prepare_preview_cache_sync(source.to_string_lossy().to_string(), 2, 1.0, settings.clone(), &preview).unwrap();
     assert!(!cache.frames.is_empty(), "preview cache produced no frames");
     let first_png = hidden_command(&settings.ffmpeg_path)
         .args([

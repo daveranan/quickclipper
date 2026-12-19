@@ -8,7 +8,35 @@ In the viewer, **Copy Frame** pauses playback and copies the current frame to th
 
 While exporting, **Stop Export** cancels the active job and removes its temporary files. It also works for WAV exports, size-cap retries, and encoder benchmarks; completed benchmark files remain available.
 
-Recording uses FFmpeg Desktop Duplication by default to capture GPU-presented windows. The Capture Region panel can switch to the legacy GDI method for comparison. Desktop Duplication requires an FFmpeg build with the `ddagrab` filter and a region contained on one display; QuickClipper reports a clear error if either requirement is not met.
+## Editor shortcuts
+
+Tap **C** to mark the start of a cut and tap it again to finish. **X** also works. Hold **C** and move the pointer horizontally to scrub without making a cut. **Space** toggles playback and the left and right arrows step one frame. Use **I/O** to set the in and out points, **Shift+I/O** to jump to them, **[** and **]** to mark a speed range, and **Delete** to remove selected clips. **F** toggles the fullscreen viewer. When typing in a field, press Enter or click back into the timeline to resume editing shortcuts.
+
+## Recording on Windows
+
+- **Win+Shift+R** starts area selection directly. Drag on one display and release to start recording. Escape or right-click cancels.
+- **Ctrl+Shift+3** or **Win+Shift+3** opens a standalone picker over the dimmed desktop. Choose an application, an entire screen, or an area. The **Choose Source** button and tray **Record / Stop** open the same picker.
+- Press either picker shortcut or **Win+Shift+R** during recording to stop and open the take in the editor. Change **Area Hotkey**, **Window Picker Hotkey**, or **Alternate Picker Hotkey** in Settings. The tray icon turns red during recording. **Reset Recording** discards the current take and restarts with the same source.
+
+- **Applications** captures one window through Windows Graphics Capture. Other windows can cover it. Resizing fits the content into the initial frame. Keep the window unminimized. Audio includes all system playback.
+- **Entire Screen** captures the chosen monitor. **Area** uses the same drag-and-release gesture as Win+Shift+R.
+- **Desktop Duplication** requires FFmpeg with `ddagrab` and a display on the capture adapter. GDI remains available for screen and area capture. Applications require `gfxcapture` (tested with FFmpeg 9.1). Set an explicit FFmpeg path in Settings or place `ffmpeg.exe` and `ffprobe.exe` beside QuickClipper to use them with the default path.
+
+Recording hotkeys stay registered while the editor is hidden. Use **Save Settings** to apply changes. A blank field disables that binding. If Windows already reserves Win+Shift+3, Win+Shift+4, or Win+Shift+R, QuickClipper uses a Windows keyboard hook for those configured combinations while running. Change or clear a binding to restore its usual Windows action. Other conflicts are shown in Settings.
+
+The Windows recorder tries H.264 NVENC at constant QP 17 directly from D3D11 textures. If NVENC fails at startup it retries with x264. GDI uses x264. Use 30 fps for lighter capture or 60 fps for motion. New recordings use half-second keyframe intervals for faster timeline scrubbing. The video and system audio are combined into MP4 without re-encoding the video. To make a smaller copy, enable **Size Cap**, set **Max MB** and export. Changing the container alone does little to reduce file size.
+
+## Interrupted recordings
+
+If QuickClipper closes unexpectedly or cannot finish saving a take, reopen the editor and select **Recover** in the Media Pool. Each entry shows the recording time, size, and available tracks. **Show files** opens the working folder. Choose **Recover & open** to assemble a normal MP4 from complete fragments. Use **Recover video only** if the audio is damaged. **Discard** asks for confirmation before permanently deleting the unfinished take.
+
+Recovery applies to recordings started with this build or later. A crash can lose the current fragment, audio still buffered at startup, or data that has not reached disk. Very short takes may have no complete fragment. **Reset Recording** intentionally discards the current take.
+
+On Windows the working tracks are under `%LOCALAPPDATA%\QuickClipper\Media\Recovery`. Completed MP4s go into the parent Media folder. Video is copied without re-encoding. QuickClipper checks the assembled file before publishing it and keeps the source tracks if that fails. Have room for both the working tracks and finished file during recovery.
+
+## Preview work
+
+Switching clips cancels the previous clip's thumbnail, exact-frame, waveform, and playback conversion jobs. QuickClipper removes their cached files after the workers exit. A canceled file picker leaves the current preview running. Exports and source recordings are independent of preview cleanup.
 
 ## macOS
 

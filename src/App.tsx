@@ -5,7 +5,6 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import type { DragDropEvent } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { register, unregisterAll } from '@tauri-apps/plugin-global-shortcut'
 import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification'
 import { relaunch } from '@tauri-apps/plugin-process'
 import { check } from '@tauri-apps/plugin-updater'
@@ -42,6 +41,8 @@ import {
   Trash2,
   Undo2,
 } from 'lucide-react'
+import { RecordingPicker, type Choice } from './RecordingPicker'
+import { RecordingRecovery, type InterruptedRecording } from './RecordingRecovery'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -83,6 +84,7 @@ import {
   normalizeSourceToSegments,
   planSeekedFollowUp,
   planVideoSeek,
+  canSeekVideo,
   resolvePreviewStillPath,
   sampleSegmentFrames,
   selectViewerDrawSource,
@@ -100,6 +102,7 @@ import type { FileDropOverlayState } from '@/fileDrop'
 const MIN_MEDIA_RATE = 0.0625
 const MAX_MEDIA_RATE = 16
 
+const isWindows = typeof navigator !== 'undefined' && /Windows/.test(navigator.userAgent)
 const isMac = typeof navigator !== 'undefined' && /Mac/.test(navigator.userAgent)
 
 const defaultSettings: AppSettings = {
@@ -123,6 +126,8 @@ const defaultSettings: AppSettings = {
   startWithWindows: true,
   startHiddenInTray: true,
   recordHotkey: isMac ? 'Control+Shift+R' : 'Super+Shift+R',
+  pickerHotkey: isWindows ? 'Ctrl+Shift+3' : '',
+  alternatePickerHotkey: isWindows ? 'Win+Shift+3' : '',
   resetHotkey: isMac ? 'Control+Shift+4' : 'Super+Shift+4',
   githubRepositoryUrl: 'https://github.com/daveranan/clipper',
 }
@@ -185,6 +190,14 @@ type EditSnapshot = {
 
 function App() {
   const params = new URLSearchParams(window.location.search)
+  if (params.get('picker') === '1') {
+    document.documentElement.classList.add('transparent-window')
+    return <RecordingPicker
+      x={Number(params.get('x'))} y={Number(params.get('y'))}
+      fps={Number(params.get('fps'))} shortcut={params.get('shortcut') ?? ''}
+      choose={choice => { void invoke('finish_recording_picker', { choice }) }}
+    />
+  }
   if (params.get('selector') === '1') {
     document.documentElement.classList.add('transparent-window')
     return <RegionSelector />
@@ -197,7 +210,20 @@ function App() {
   return <MainApp />
 }
 
+type HotkeyStatus = { active: [string, string, string, string], errors: string[] }
+
+function hotkeyLabel(value: string) {
+  return value.replace(/Super/gi, isMac ? 'Cmd' : 'Win').replace(/Control/gi, 'Ctrl').replace(/Digit(\d)/g, '$1')
+}
+
+const commandLabel = isMac ? 'Cmd' : 'Ctrl'
+
 function MainApp() {
+  const [hotkeys, setHotkeys] = useState<HotkeyStatus>({ active: ['', '', '', ''], errors: [] })
+  const [settingsError, setSettingsError] = useState('')
+  const [areaKey, primaryPickerKey, resetKey, alternatePickerKey] = hotkeys.active.map(hotkeyLabel)
+  const pickerKey = primaryPickerKey || alternatePickerKey
+  const recordKey = isWindows ? pickerKey : areaKey
   const [settings, setSettings] = useState<AppSettings>(defaultSettings)
   const [clip, setClip] = useState<VideoInfo | null>(null)
   const [preview, setPreview] = useState<PreviewCache | null>(null)
@@ -211,6 +237,10 @@ function MainApp() {
   const exportOperationRef = useRef<ExportOperation | null>(null)
   const copyingFrameRef = useRef(false)
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false)
+  const recordingBusy = useRef(false)
+  const startingCapture = useRef(false)
+  const stopAfterStart = useRef(false)
+  const activeRequest = useRef<RecordingRequest | null>(null)
   const [isRecording, setIsRecording] = useState(false)
   const [isPlaying, setIsPlaying] = useState(false)
   const [audioDevices, setAudioDevices] = useState<string[]>([])
@@ -250,6 +280,8 @@ function MainApp() {
   const [snappingEnabled, setSnappingEnabled] = useState(true)
   const [syncLinked, setSyncLinked] = useState(true)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [interrupted, setInterrupted] = useState<InterruptedRecording[]>([])
+  const [recoveryOpen, setRecoveryOpen] = useState(false)
   const [fileDropOverlay, setFileDropOverlay] = useState<FileDropOverlayState>(null)
   const fileDropOverlayRef = useRef<FileDropOverlayState>(null)
   const [isGeneratingWaveform, setIsGeneratingWaveform] = useState(false)
@@ -267,6 +299,7 @@ function MainApp() {
   const timelineDragRef = useRef<TimelineDragState | null>(null)
   const timelineSurfaceRef = useRef<HTMLDivElement | null>(null)
   const cScrubModeRef = useRef(false)
+  const cutPress = useRef<{ started: number, travel: number } | null>(null)
   const exactFrameAfterDragRef = useRef(false)
   const exactFrameAfterStepRef = useRef(false)
   const audioMutedForSourceRef = useRef<(sourceTime: number) => boolean>(() => false)
@@ -288,8 +321,14 @@ function MainApp() {
   const [viewerDrawTick, setViewerDrawTick] = useState(0)
   const bumpViewerDraw = useCallback(() => setViewerDrawTick((value) => value + 1), [])
   const viewerHasContentRef = useRef(false)
-  const toggleRecordingRef = useRef<() => void>(() => undefined)
+  const toggleRecordingRef = useRef<(mode?: 'area' | 'picker') => void>(() => undefined)
   const resetRecordingRef = useRef<() => void>(() => undefined)
+
+  const refreshRecovery = useCallback(() => {
+    void tauriInvoke<InterruptedRecording[]>('interrupted_recordings')
+      .then(setInterrupted)
+      .catch(error => setStatus(`Could not check recording recovery. ${shortError(error)}`))
+  }, [])
 
   useEffect(() => {
     if (!canUseTauri()) {
@@ -297,6 +336,10 @@ function MainApp() {
       return
     }
 
+    refreshRecovery()
+    void tauriInvoke<HotkeyStatus>('hotkey_status')
+      .then(setHotkeys)
+      .catch(error => setStatus(shortError(error)))
     tauriInvoke<AppSettings>('load_settings')
       .then(async (loaded) => {
         const nextSettings = { ...defaultSettings, ...loaded }
@@ -308,7 +351,7 @@ function MainApp() {
         setSettings(nextSettings)
       })
       .catch((error) => setStatus(shortError(error)))
-  }, [])
+  }, [refreshRecovery])
 
   useEffect(() => {
     currentTimeRef.current = currentTime
@@ -1005,8 +1048,28 @@ function MainApp() {
       refreshHistoryState()
       setIsGeneratingWaveform(true)
 
+      // Tell Rust to retire the previous workers before dispatching any new
+      // jobs. Keep direct playback independent of thumbnail/proxy preparation.
+      setIsPreparing(!nextClip.browserSafe)
+      if (nextClip.browserSafe) {
+        setPlaybackPath(nextClip.path)
+        setStatus('Clip ready')
+      }
+      try {
+        await tauriInvoke('begin_preview', { previewId: nextClip.id })
+      } catch (error) {
+        if (clipEpoch === clipEpochRef.current) {
+          setIsGeneratingWaveform(false)
+          setIsPreparing(false)
+          setStatus(shortError(error))
+        }
+        return
+      }
+      if (clipEpoch !== clipEpochRef.current) return
+
       // Thumbnails and waveform fill in independently without blocking playback.
       void tauriInvoke<PreviewCache>('prepare_preview_cache', {
+        previewId: nextClip.id,
         inputPath: nextClip.path,
         fps: 2,
         maxSeconds: nextClip.durationSeconds,
@@ -1022,6 +1085,7 @@ function MainApp() {
         })
 
       void tauriInvoke<WaveformPeakData>('generate_waveform', {
+        previewId: nextClip.id,
         inputPath: nextClip.path,
         points: clamp(Math.ceil(nextClip.durationSeconds * 600), 12000, 65536),
         settings,
@@ -1040,17 +1104,12 @@ function MainApp() {
           }
         })
 
-      if (nextClip.browserSafe) {
-        setPlaybackPath(nextClip.path)
-        setIsPreparing(false)
-        setStatus('Clip ready')
-        return
-      }
+      if (nextClip.browserSafe) return
 
       setStatus('Preparing playback')
-      setIsPreparing(true)
       try {
         const playback = await tauriInvoke<string>('prepare_playback_source', {
+          previewId: nextClip.id,
           inputPath: nextClip.path,
           settings,
         })
@@ -1085,6 +1144,7 @@ function MainApp() {
       setSuppressProxyCache(true)
       try {
         const path = await tauriInvoke<string>('extract_exact_frame', {
+          previewId: clip.id,
           inputPath: clip.path,
           secondsAt: time,
           settings,
@@ -1153,9 +1213,12 @@ function MainApp() {
   const saveSettings = async () => {
     try {
       await tauriInvoke('set_start_at_login', { enabled: settings.startWithWindows })
-      await tauriInvoke('save_settings', { settings })
+      setHotkeys(await tauriInvoke<HotkeyStatus>('save_settings', { settings }))
+      setSettingsError('')
+      setSettingsOpen(false)
       setStatus('Settings saved')
     } catch (error) {
+      setSettingsError(shortError(error))
       setStatus(shortError(error))
     }
   }
@@ -1351,59 +1414,108 @@ function MainApp() {
     await appWindow.setFocus()
   }
 
-  const toggleRecording = async () => {
+  const finishRecording = async () => {
+    setStatus('Stopping recording')
+    const nextClip = await tauriInvoke<VideoInfo>('stop_recording', { settings: activeRequest.current?.settings ?? settings })
+    setIsRecording(false)
+    activeRequest.current = null
+    await focusAppWindow()
+    await loadClip(nextClip)
+  }
+
+  const toggleRecording = async (mode: 'area' | 'picker' = 'picker') => {
+    if (recoveryOpen) return
+    if (recordingBusy.current) {
+      if (startingCapture.current) stopAfterStart.current = true
+      return
+    }
+    recordingBusy.current = true
     try {
       if (isRecording) {
-        setStatus('Stopping recording')
-        const nextClip = await tauriInvoke<VideoInfo>('stop_recording', { settings })
-        setIsRecording(false)
-        await focusAppWindow()
-        await loadClip(nextClip)
-        await focusAppWindow()
+        await finishRecording()
         return
       }
-      setStatus('Drag a recording region')
-      const region = await tauriInvoke<Omit<RecordingRequest, 'settings'> | null>('open_region_selector')
-      if (region) {
-        await startRecordingWithRegion(region)
-      } else {
+      playbackRef.current?.pause()
+      setIsPlaying(false)
+      // A global shortcut must never bring the editor forward to choose a source.
+      const editor = isWindows ? getCurrentWindow() : null
+      const restoreEditor = editor && await editor.isVisible() && !await editor.isMinimized()
+      if (restoreEditor) await tauriInvoke('hide_for_capture')
+      const choice: Choice = isWindows && mode === 'picker'
+        ? await tauriInvoke<Choice>('open_recording_picker', {
+          fps: settings.frameRate, shortcut: pickerKey || areaKey,
+        })
+        : 'area'
+      const region = choice === 'area'
+        ? await tauriInvoke<Omit<RecordingRequest, 'settings'> | null>('open_region_selector')
+        : choice
+      if (!region) {
+        if (restoreEditor) await focusAppWindow()
         setStatus('Recording canceled')
+        return
       }
+      const request: RecordingRequest = {
+        x: Math.round(region.x), y: Math.round(region.y),
+        width: makeEven(Math.max(8, region.width)), height: makeEven(Math.max(8, region.height)),
+        hwnd: region.hwnd, pid: region.pid, fullScreen: choice !== 'area' && !region.hwnd,
+        settings,
+      }
+      startingCapture.current = true
+      const encoder = await tauriInvoke<string>('start_recording', { request })
+      startingCapture.current = false
+      activeRequest.current = request
+      if (stopAfterStart.current) {
+        await finishRecording()
+        return
+      }
+      setRecordingRegion({ x: request.x, y: request.y, width: request.width, height: request.height })
+      setIsRecording(true)
+      const method = request.hwnd ? 'Windows Graphics Capture' : isMac ? 'AVFoundation' : settings.captureBackend === 'gdi' ? 'GDI' : 'Desktop Duplication'
+      setStatus(`Recording ${request.width}x${request.height} via ${method} · ${encoder}`)
     } catch (error) {
+      activeRequest.current = null
       setIsRecording(false)
+      refreshRecovery()
       setStatus(shortError(error))
+      if (isWindows) await focusAppWindow()
+    } finally {
+      startingCapture.current = false
+      stopAfterStart.current = false
+      recordingBusy.current = false
     }
   }
 
-  const startRecordingWithRegion = async (region: Omit<RecordingRequest, 'settings'>) => {
-    const normalized = {
-      x: Math.round(region.x),
-      y: Math.round(region.y),
-      width: makeEven(Math.max(8, region.width)),
-      height: makeEven(Math.max(8, region.height)),
-    }
-    setRecordingRegion(normalized)
-    const request: RecordingRequest = { ...normalized, settings }
-    await tauriInvoke<string>('start_recording', { request })
-    setIsRecording(true)
-    const method = isMac ? 'AVFoundation' : settings.captureBackend === 'gdi' ? 'GDI' : 'Desktop Duplication'
-    setStatus(`Recording ${normalized.width}x${normalized.height} at ${normalized.x},${normalized.y} via ${method}`)
-  }
+  useEffect(() => {
+    if (!isRecording) return
+    let disposed = false
+    const timer = window.setInterval(async () => {
+      if (recordingBusy.current) return
+      const ended = await tauriInvoke<boolean>('recording_ended').catch(() => false)
+      if (ended && !disposed && !recordingBusy.current) toggleRecordingRef.current()
+    }, 1000)
+    return () => { disposed = true; window.clearInterval(timer) }
+  }, [isRecording])
 
   const selectCaptureBackend = (captureBackend: AppSettings['captureBackend']) => {
     const nextSettings = { ...settings, captureBackend }
     setSettings(nextSettings)
-    void tauriInvoke('save_settings', { settings: nextSettings }).catch((error) => setStatus(shortError(error)))
+    void tauriInvoke<HotkeyStatus>('save_settings', { settings: nextSettings }).then(setHotkeys).catch((error) => setStatus(shortError(error)))
   }
 
   const resetRecording = async () => {
+    if (recordingBusy.current || !activeRequest.current) return
+    recordingBusy.current = true
     try {
-      const request: RecordingRequest = { ...recordingRegion, settings }
-      await tauriInvoke<string>('reset_recording', { request })
-      setIsRecording(true)
-      setStatus('Recording reset')
+      const encoder = await tauriInvoke<string>('reset_recording', { request: activeRequest.current })
+      setStatus(`Recording reset · ${encoder}`)
     } catch (error) {
+      activeRequest.current = null
+      setIsRecording(false)
+      refreshRecovery()
       setStatus(shortError(error))
+      await focusAppWindow()
+    } finally {
+      recordingBusy.current = false
     }
   }
 
@@ -1523,10 +1635,11 @@ function MainApp() {
       activelyScrubbing: isActivelyScrubbing(),
     })
     pendingVideoSeekRef.current = null
+    // Paint synchronously before the next pointer event starts another seek.
+    if (followUp.paintNow && isActivelyScrubbing() && !media.seeking && media.readyState >= 2 && media.videoWidth > 0) {
+      paintCanvasSource(media)
+    }
     if (followUp.nextSeekTarget !== null) {
-      if (followUp.paintNow && media.readyState >= 2 && media.videoWidth > 0) {
-        paintCanvasSource(media)
-      }
       dispatchVideoSeek(media, followUp.nextSeekTarget)
       return
     }
@@ -1536,7 +1649,7 @@ function MainApp() {
   const seek = (value: number, exact = false) => {
     const next = normalizePlayableSourceTime(value, cuts, trimStart, trimEnd)
     const media = playbackRef.current
-    const videoReady = Boolean(media && media.readyState >= 2 && media.videoWidth > 0)
+    const videoReady = canSeekVideo(media)
     if (isPlaying) {
       currentTimeRef.current = next
       expectedVideoTimeRef.current = null
@@ -1572,7 +1685,7 @@ function MainApp() {
   const previewSourceTime = (value: number, exact = false) => {
     const next = clamp(value, 0, Math.max(clip?.durationSeconds ?? 0, 0))
     const media = playbackRef.current
-    const videoReady = Boolean(media && media.readyState >= 2 && media.videoWidth > 0)
+    const videoReady = canSeekVideo(media)
     if (!isPlaying && videoReady && media) {
       requestVideoSeek(next, { coalesce: !exact && isActivelyScrubbing() })
       return
@@ -1603,7 +1716,7 @@ function MainApp() {
       return
     }
     const media = playbackRef.current
-    const videoReady = Boolean(media && media.readyState >= 2 && media.videoWidth > 0)
+    const videoReady = canSeekVideo(media)
     if (videoReady && media) {
       requestVideoSeek(nextSource, { coalesce: false })
     } else {
@@ -1653,7 +1766,7 @@ function MainApp() {
     }
     setIsPlaying(false)
     const nextSource = adjacentSourceFrame(baseSource, direction, effectiveFrameRate, videoClipSegments)
-    const videoReady = Boolean(media && media.readyState >= 2 && media.videoWidth > 0)
+    const videoReady = canSeekVideo(media)
 
     if (videoReady && media) {
       isStepRepeatingRef.current = !exact
@@ -1988,14 +2101,38 @@ function MainApp() {
   }
 
   useEffect(() => {
-    toggleRecordingRef.current = () => {
-      void toggleRecording()
+    toggleRecordingRef.current = (mode) => {
+      void toggleRecording(mode)
     }
     resetRecordingRef.current = () => {
       void resetRecording()
     }
   })
 
+  const setTrimPoint = (edge: 'in' | 'out') => {
+    if (!clip) return
+    beginEdit('Set ' + edge)
+    const audioOnly = !syncLinked && selectedClip?.track === 'audio'
+    if (edge === 'in') {
+      const value = clamp(currentTime, 0, Math.max(0, (audioOnly ? audioTrimEnd : trimEnd) - 0.033))
+      if (!audioOnly) setTrimStart(value)
+      if (audioOnly || syncLinked) setAudioTrimStart(value)
+    } else {
+      const value = clamp(currentTime, Math.min(clip.durationSeconds, (audioOnly ? audioTrimStart : trimStart) + 0.033), clip.durationSeconds)
+      if (!audioOnly) setTrimEnd(value)
+      if (audioOnly || syncLinked) setAudioTrimEnd(value)
+    }
+    finishEdit()
+  }
+
+  const goToTrimPoint = (edge: 'in' | 'out') => {
+    const audio = selectedClip?.track === 'audio'
+    if (edge === 'in') seek(audio ? audioTrimStart : trimStart, true)
+    else seek(audio ? audioTrimEnd : trimEnd, true)
+  }
+
+  const setTrimFromKey = useEffectEvent(setTrimPoint)
+  const goToTrimFromKey = useEffectEvent(goToTrimPoint)
   const undoEditFromKey = useEffectEvent(undoEdit)
   const redoEditFromKey = useEffectEvent(redoEdit)
   const deleteSelectedClipFromKey = useEffectEvent(deleteSelectedClip)
@@ -2007,7 +2144,7 @@ function MainApp() {
     cScrubModeRef.current = true
     setIsCScrubbing(true)
     const media = playbackRef.current
-    if (media && media.readyState >= 2 && media.videoWidth > 0) {
+    if (media && canSeekVideo(media)) {
       if (isPlaying) {
         media.pause()
         const pausedAt = Number.isFinite(media.currentTime)
@@ -2030,6 +2167,7 @@ function MainApp() {
     flushPendingVideoSeek()
   })
   const flushScrubBlur = useEffectEvent(() => {
+    cutPress.current = null
     cScrubModeRef.current = false
     isStepRepeatingRef.current = false
     setIsCScrubbing(false)
@@ -2039,16 +2177,29 @@ function MainApp() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null
-      const isEditable = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.tagName === 'SELECT' || target?.isContentEditable
+      if (event.isComposing || event.defaultPrevented) return
+      const isEditable = target?.matches('textarea, select, input:not([type=checkbox]):not([type=range]):not([type=radio])') || target?.isContentEditable
+      if (event.key === 'Escape' && settingsOpen) {
+        event.preventDefault()
+        setSettingsOpen(false)
+        return
+      }
       if (event.key === 'Escape' && isViewerFullscreen) {
         event.preventDefault()
         exitViewerFullscreen()
         return
       }
-      if (isEditable || settingsOpen) {
+      if (target instanceof HTMLInputElement && isEditable && (event.key === 'Enter' || event.key === 'Escape')) {
+        target.blur()
         return
       }
-      if (!event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === 'f' && !event.repeat) {
+      if (isEditable || settingsOpen || event.altKey) {
+        return
+      }
+      // Keep the native Space/arrow behavior of a focused checkbox or slider.
+      if (target?.matches('input') && (event.code === 'Space' || event.key.startsWith('Arrow'))) return
+      const letter = /^[a-z]$/i.test(event.key) ? event.key.toLowerCase() : event.code.replace(/^Key/, '').toLowerCase()
+      if (!event.ctrlKey && !event.metaKey && letter === 'f' && !event.repeat) {
         event.preventDefault()
         toggleViewerFullscreen()
         return
@@ -2074,7 +2225,7 @@ function MainApp() {
         showViewerActualSize()
         return
       }
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
+      if (commandKey && letter === 'z') {
         event.preventDefault()
         if (event.shiftKey) {
           redoEditFromKey()
@@ -2083,14 +2234,15 @@ function MainApp() {
         }
         return
       }
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'y') {
+      if (commandKey && letter === 'y') {
         event.preventDefault()
         redoEditFromKey()
         return
       }
+      if (commandKey || !clip) return
       if (event.code === 'Space') {
         event.preventDefault()
-        togglePlaybackFromKey()
+        if (!event.repeat) togglePlaybackFromKey()
         return
       }
       if (event.key === 'ArrowLeft') {
@@ -2105,21 +2257,31 @@ function MainApp() {
       }
       if (event.key === 'Delete' || event.key === 'Backspace') {
         event.preventDefault()
-        deleteSelectedClipFromKey()
+        if (!event.repeat) deleteSelectedClipFromKey()
         return
       }
-      if (event.key.toLowerCase() === 'x') {
+      if (letter === 'i' || letter === 'o') {
         event.preventDefault()
-        toggleCutFromKey()
+        const edge = letter === 'i' ? 'in' : 'out'
+        if (!event.repeat) {
+          if (event.shiftKey) goToTrimFromKey(edge)
+          else setTrimFromKey(edge)
+        }
+        return
+      }
+      if (letter === 'x') {
+        event.preventDefault()
+        if (!event.repeat) toggleCutFromKey()
+        return
       }
       if (event.key === '[' || event.key === ']') {
         event.preventDefault()
-        markSpeedFromKey(event.key === '[' ? 'start' : 'end')
+        if (!event.repeat) markSpeedFromKey(event.key === '[' ? 'start' : 'end')
         return
       }
-      if (event.key.toLowerCase() === 'c' && !event.repeat) {
+      if (letter === 'c') {
         event.preventDefault()
-        startCScrubFromKey()
+        if (!event.repeat) cutPress.current = { started: event.timeStamp, travel: 0 }
       }
     }
     const onKeyUp = (event: KeyboardEvent) => {
@@ -2132,8 +2294,11 @@ function MainApp() {
         }
         return
       }
-      if (event.key.toLowerCase() === 'c') {
-        stopCScrubFromKey()
+      if (cutPress.current && (event.key.toLowerCase() === 'c' || event.code === 'KeyC')) {
+        const held = event.timeStamp - cutPress.current.started
+        cutPress.current = null
+        if (cScrubModeRef.current) stopCScrubFromKey()
+        else if (held < 350 && !settingsOpen && !event.ctrlKey && !event.metaKey && !event.altKey) toggleCutFromKey()
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -2185,7 +2350,7 @@ function MainApp() {
       }
       previewSourceTime(nextStart)
       const media = playbackRef.current
-      exactFrameAfterDragRef.current = !(media && media.readyState >= 2 && media.videoWidth > 0)
+      exactFrameAfterDragRef.current = !canSeekVideo(media)
       return
     }
     if (drag.mode === 'trim-end') {
@@ -2202,7 +2367,7 @@ function MainApp() {
       }
       previewSourceTime(nextEnd)
       const media = playbackRef.current
-      exactFrameAfterDragRef.current = !(media && media.readyState >= 2 && media.videoWidth > 0)
+      exactFrameAfterDragRef.current = !canSeekVideo(media)
       return
     }
     if (drag.mode === 'cut-start' || drag.mode === 'cut-end') {
@@ -2232,7 +2397,7 @@ function MainApp() {
       }
       previewSourceTime(previewAt)
       const media = playbackRef.current
-      exactFrameAfterDragRef.current = !(media && media.readyState >= 2 && media.videoWidth > 0)
+      exactFrameAfterDragRef.current = !canSeekVideo(media)
       return
     }
     seekTimeline(secondsAt)
@@ -2275,8 +2440,13 @@ function MainApp() {
   useEffect(() => {
     const onPointerMove = (event: PointerEvent) => {
       const surface = timelineSurfaceRef.current
-      if (!clip || !surface || !cScrubModeRef.current || settingsOpen) {
+      if (!clip || !surface || !cutPress.current || timelineDragRef.current || settingsOpen) {
         return
+      }
+      if (!cScrubModeRef.current) {
+        cutPress.current.travel += Math.abs(event.movementX) + Math.abs(event.movementY)
+        if (cutPress.current.travel < 4 && event.timeStamp - cutPress.current.started < 180) return
+        startCScrubFromKey()
       }
       const rect = surface.getBoundingClientRect()
       const x = clamp(event.clientX - rect.left, 0, rect.width)
@@ -2297,48 +2467,18 @@ function MainApp() {
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as HTMLElement | null
-      if (!target?.closest('.timeline-clip, .speed-panel')) {
+      // Timeline drags prevent the browser's normal focus transfer.
+      const active = document.activeElement
+      if (active instanceof HTMLElement && active.matches('input, textarea, select') && !target?.closest('label, input, textarea, select')) {
+        active.blur()
+      }
+      if (!target?.closest('.timeline-clip, .speed-panel, .transport, .trim-controls')) {
         clearClipSelection()
       }
     }
-    window.addEventListener('pointerdown', onPointerDown)
-    return () => window.removeEventListener('pointerdown', onPointerDown)
+    window.addEventListener('pointerdown', onPointerDown, true)
+    return () => window.removeEventListener('pointerdown', onPointerDown, true)
   }, [])
-
-  useEffect(() => {
-    if (!canUseTauri()) {
-      return
-    }
-
-    let disposed = false
-    unregisterAll()
-      .then(async () => {
-        if (disposed) {
-          return
-        }
-        // An empty hotkey field means no hotkey for that action.
-        if (settings.recordHotkey.trim()) {
-          await register(settings.recordHotkey, (event) => {
-            if (event.state === 'Pressed') {
-              toggleRecordingRef.current()
-            }
-          })
-        }
-        if (settings.resetHotkey.trim()) {
-          await register(settings.resetHotkey, (event) => {
-            if (event.state === 'Pressed') {
-              resetRecordingRef.current()
-            }
-          })
-        }
-      })
-      .catch((error) => setStatus(`Hotkey unavailable: ${shortError(error)}`))
-
-    return () => {
-      disposed = true
-      void unregisterAll()
-    }
-  }, [settings.recordHotkey, settings.resetHotkey])
 
   const handleDragDropEvent = useEffectEvent((payload: DragDropEvent) => {
     const transition = reduceFileDropEvent(fileDropOverlayRef.current, payload)
@@ -2398,6 +2538,7 @@ function MainApp() {
       return
     }
     const cleanups = Promise.all([
+      listen('record-area', () => toggleRecordingRef.current('area')),
       listen('tray-record-toggle', () => toggleRecordingRef.current()),
       listen('tray-record-reset', () => resetRecordingRef.current()),
     ])
@@ -2473,6 +2614,10 @@ function MainApp() {
     }
     event.preventDefault()
     event.stopPropagation()
+    if (drag.mode !== 'pan' && isPlaying) {
+      playbackRef.current?.pause()
+      setIsPlaying(false)
+    }
     if (drag.mode !== 'seek' && drag.mode !== 'pan') {
       beginEdit('Timeline drag')
       setIsTimelinePreviewing(true)
@@ -2558,10 +2703,10 @@ function MainApp() {
           <span>{clip ? `${formatTime(keptSeconds)} kept` : 'Open, drop, or record a clip'}</span>
         </div>
         <div className="top-actions">
-          <Button size="icon" variant="subtle" disabled={!canUndo} onClick={undoEdit}>
+          <Button size="icon" variant="subtle" disabled={!canUndo} title={`Undo (${commandLabel}+Z)`} onClick={undoEdit}>
             <Undo2 />
           </Button>
-          <Button size="icon" variant="subtle" disabled={!canRedo} onClick={redoEdit}>
+          <Button size="icon" variant="subtle" disabled={!canRedo} title={`Redo (${commandLabel}+Shift+Z)`} onClick={redoEdit}>
             <Redo2 />
           </Button>
           <label className="top-toggle">
@@ -2634,7 +2779,7 @@ function MainApp() {
           <Button size="icon" variant="subtle" onClick={openSaveFolder} title="Open export folder">
             <FolderOpen />
           </Button>
-          <Button size="icon" variant="subtle" onClick={() => setSettingsOpen(true)}>
+          <Button size="icon" variant="subtle" aria-label="Settings" title="Settings" onClick={() => setSettingsOpen(true)}>
             <Settings2 />
           </Button>
         </div>
@@ -2645,21 +2790,35 @@ function MainApp() {
           <Card className="media-bin">
             <CardHeader className="flex-row items-center justify-between">
               <CardTitle>Media Pool</CardTitle>
-              <Badge>{clip ? '1 clip' : 'empty'}</Badge>
+              {interrupted.length ? (
+                <button className="recovery-button" disabled={isRecording || isExporting} title="Review interrupted recordings"
+                  onClick={() => { if (!recordingBusy.current) setRecoveryOpen(true) }}>
+                  <RotateCcw size={13} /> Recover ({interrupted.length})
+                </button>
+              ) : <Badge>{clip ? '1 clip' : 'empty'}</Badge>}
             </CardHeader>
             <CardContent className="space-y-3">
               <Button className="w-full justify-start" variant="primary" onClick={openVideo}>
                 <FolderOpen />
                 Open Video
               </Button>
-              <Button className="w-full justify-start" variant={isRecording ? 'danger' : 'default'} onClick={toggleRecording}>
+              <Button className="w-full justify-start" variant={isRecording ? 'danger' : 'default'} onClick={() => void toggleRecording()}>
                 {isRecording ? <Square /> : <Radio />}
-                {isRecording ? 'Stop Recording' : 'Record Region'}
+                {isRecording ? 'Stop Recording' : isWindows ? 'Choose Source…' : 'Record Region'}
+                {(recordKey || (isRecording && areaKey)) && <kbd className="ml-auto">{recordKey || areaKey}</kbd>}
               </Button>
+              {isWindows && !isRecording && (
+                <Button className="w-full justify-start" variant="subtle" onClick={() => void toggleRecording('area')}>
+                  <CropIcon /> Record Area
+                  {areaKey && <kbd className="ml-auto">{areaKey}</kbd>}
+                </Button>
+              )}
               <Button className="w-full justify-start" variant="subtle" disabled={!isRecording} onClick={resetRecording}>
                 <Timer />
                 Reset Recording
+                {resetKey && <kbd className="ml-auto">{resetKey}</kbd>}
               </Button>
+              {hotkeys.errors.length > 0 && <p className="shortcut-error" role="alert">{hotkeys.errors.join('. ')}. Check Settings.</p>}
               <Button className="w-full justify-start" variant="subtle" disabled={!clip} onClick={resetClipEdits}>
                 <RotateCcw />
                 Reset Edits
@@ -2688,7 +2847,7 @@ function MainApp() {
 
           <Card>
             <CardHeader>
-              <CardTitle>Capture Region</CardTitle>
+              <CardTitle>{isWindows ? 'Screen & Area' : 'Capture Region'}</CardTitle>
             </CardHeader>
             <CardContent className="space-y-2">
               <div className="space-y-1">
@@ -2723,18 +2882,18 @@ function MainApp() {
                 {isCopyingFrame ? 'Copying…' : 'Copy Frame'}
               </Button>
               <div className="viewer-zoom-controls" aria-label="Viewer zoom controls">
-                <Button size="icon" variant="ghost" disabled={!viewerSourceSize} aria-label="Zoom out" title="Zoom Out (Ctrl+-)" onClick={() => zoomViewerBy(1 / 1.25)}>
+                <Button size="icon" variant="ghost" disabled={!viewerSourceSize} aria-label="Zoom out" title={`Zoom Out (${commandLabel}+-)`} onClick={() => zoomViewerBy(1 / 1.25)}>
                   <Minus />
                 </Button>
                 <span className="viewer-zoom-readout" aria-live="polite">{Math.round(viewerView.scale * 100)}%</span>
-                <Button size="icon" variant="ghost" disabled={!viewerSourceSize} aria-label="Zoom in" title="Zoom In (Ctrl++)" onClick={() => zoomViewerBy(1.25)}>
+                <Button size="icon" variant="ghost" disabled={!viewerSourceSize} aria-label="Zoom in" title={`Zoom In (${commandLabel}++)`} onClick={() => zoomViewerBy(1.25)}>
                   <Plus />
                 </Button>
-                <Button size="sm" variant={viewerView.mode === 'fit' ? 'primary' : 'ghost'} disabled={!viewerSourceSize} title="Fit / Reset View (Ctrl+0)" onClick={resetViewer}>
-                  Fit
+                <Button size="sm" variant={viewerView.mode === 'fit' ? 'primary' : 'ghost'} disabled={!viewerSourceSize} title={`Fit / Reset View (${commandLabel}+0)`} onClick={resetViewer}>
+                  Fit <kbd className="zoom-key">{commandLabel}+0</kbd>
                 </Button>
-                <Button size="sm" variant={viewerView.mode === 'actual' ? 'primary' : 'ghost'} disabled={!viewerSourceSize} title="Actual Size (Ctrl+1)" onClick={showViewerActualSize}>
-                  1:1
+                <Button size="sm" variant={viewerView.mode === 'actual' ? 'primary' : 'ghost'} disabled={!viewerSourceSize} title={`Actual Size (${commandLabel}+1)`} onClick={showViewerActualSize}>
+                  1:1 <kbd className="zoom-key">{commandLabel}+1</kbd>
                 </Button>
                 <Button size="icon" variant={isViewerFullscreen ? 'primary' : 'ghost'} disabled={!viewerSourceSize} aria-label={isViewerFullscreen ? 'Exit fullscreen viewer' : 'Fullscreen viewer'} title={`${isViewerFullscreen ? 'Exit Fullscreen' : 'Fullscreen Viewer'} (F)`} onClick={toggleViewerFullscreen}>
                   {isViewerFullscreen ? <Minimize2 /> : <Maximize2 />}
@@ -2797,25 +2956,25 @@ function MainApp() {
             {clip && <CropOverlay crop={crop} sourceWidth={clip.width} sourceHeight={clip.height} view={viewerView} forceAspectLock={autoFit720} onBeginEdit={() => beginEdit('Crop')} onEndEdit={finishEdit} onChange={applyCropChange} />}
           </div>
           <div className="transport">
-            <Button size="icon" variant="ghost" onClick={() => stepFrame(-1, true)}>
+            <Button size="icon" variant="ghost" title="Previous frame (←)" onClick={() => stepFrame(-1, true)}>
               <SkipBack />
             </Button>
-            <Button size="icon" variant="primary" disabled={!clip} onClick={togglePlayback}>
+            <Button size="icon" variant="primary" disabled={!clip} title={isPlaying ? 'Pause (Space)' : 'Play (Space)'} onClick={togglePlayback}>
               {isPlaying ? <Pause /> : <Play />}
             </Button>
-            <Button size="icon" variant="ghost" onClick={() => stepFrame(1, true)}>
+            <Button size="icon" variant="ghost" title="Next frame (→)" onClick={() => stepFrame(1, true)}>
               <SkipForward />
             </Button>
-            <Button variant="subtle" disabled={!clip} onClick={toggleCut}>
+            <Button variant="subtle" disabled={!clip} title="Tap C to mark a cut, or hold C and move to scrub. X also marks a cut." onClick={toggleCut}>
               <Scissors />
-              {pendingCutStart === null ? 'Start Cut' : 'End Cut'}
+              {pendingCutStart === null ? 'Start Cut (C)' : 'End Cut (C)'}
             </Button>
             <Button variant="subtle" disabled={!clip || (selectedClip?.track === 'audio' ? audioCuts.length === 0 : cuts.length === 0)} onClick={removeCut}>
               Remove Cut
             </Button>
             <Button variant="subtle" disabled={!selectedClip && selectedClips.length === 0} onClick={deleteSelectedClip}>
               <Trash2 />
-              Delete Clip
+              Delete Clip (Del)
             </Button>
           </div>
         </section>
@@ -2851,8 +3010,8 @@ function MainApp() {
                     : 'Select clips, or mark a range with [ and ]'}
                 </div>
                 <div className="grid grid-cols-2 gap-2">
-                  <Button variant="subtle" disabled={!clip} onClick={() => markSpeed('start')}>Mark Start</Button>
-                  <Button variant="subtle" disabled={!clip} onClick={() => markSpeed('end')}>Mark End</Button>
+                  <Button variant="subtle" disabled={!clip} onClick={() => markSpeed('start')}>Mark Start <kbd>[</kbd></Button>
+                  <Button variant="subtle" disabled={!clip} onClick={() => markSpeed('end')}>Mark End <kbd>]</kbd></Button>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <div className="inline-number">
@@ -3188,52 +3347,25 @@ function MainApp() {
           </div>
         </div>
         <div className="trim-controls">
-          <Button variant="subtle" disabled={!clip} onClick={() => {
-            if (!clip) {
-              return
-            }
-            beginEdit('Set in')
-            if (syncLinked || selectedClip?.track !== 'audio') {
-              const nextStart = clamp(currentTime, 0, Math.max(0, trimEnd - 0.033))
-              setTrimStart(nextStart)
-              if (syncLinked) {
-                setAudioTrimStart(nextStart)
-              }
-            } else {
-              setAudioTrimStart(clamp(currentTime, 0, Math.max(0, audioTrimEnd - 0.033)))
-            }
-            finishEdit()
-          }}>
-            <ChevronLeft />
-            Set In
+          <Button variant="subtle" disabled={!clip} onClick={() => setTrimPoint('in')}>
+            <ChevronLeft /> Set In (I)
           </Button>
-          <Button variant="subtle" disabled={!clip} onClick={() => {
-            if (!clip) {
-              return
-            }
-            beginEdit('Set out')
-            if (syncLinked || selectedClip?.track !== 'audio') {
-              const nextEnd = clamp(currentTime, Math.min(clip.durationSeconds, trimStart + 0.033), clip.durationSeconds)
-              setTrimEnd(nextEnd)
-              if (syncLinked) {
-                setAudioTrimEnd(nextEnd)
-              }
-            } else {
-              setAudioTrimEnd(clamp(currentTime, Math.min(clip.durationSeconds, audioTrimStart + 0.033), clip.durationSeconds))
-            }
-            finishEdit()
-          }}>
-            Set Out
-            <ChevronRight />
+          <Button variant="subtle" disabled={!clip} onClick={() => setTrimPoint('out')}>
+            Set Out (O) <ChevronRight />
           </Button>
-          <Button variant="subtle" disabled={!clip} onClick={() => seek(selectedClip?.track === 'audio' ? audioTrimStart : trimStart, true)}>
-            Go In
-          </Button>
-          <Button variant="subtle" disabled={!clip} onClick={() => seek(selectedClip?.track === 'audio' ? audioTrimEnd : trimEnd, true)}>
-            Go Out
-          </Button>
+          <Button variant="subtle" disabled={!clip} onClick={() => goToTrimPoint('in')}>Go In (Shift+I)</Button>
+          <Button variant="subtle" disabled={!clip} onClick={() => goToTrimPoint('out')}>Go Out (Shift+O)</Button>
         </div>
       </section>
+      {recoveryOpen && (
+        <RecordingRecovery takes={interrupted} settings={settings} hasClip={!!clip}
+          close={() => setRecoveryOpen(false)}
+          finished={(id, recovered) => {
+            setInterrupted(items => items.filter(item => item.id !== id))
+            if (recovered || interrupted.length === 1) setRecoveryOpen(false)
+            if (recovered) void loadClip(recovered)
+          }} />
+      )}
       {settingsOpen && (
         <div className="modal-backdrop" role="presentation" onMouseDown={() => setSettingsOpen(false)}>
           <section className="settings-modal" role="dialog" aria-modal="true" aria-label="Settings" onMouseDown={(event) => event.stopPropagation()}>
@@ -3304,8 +3436,12 @@ function MainApp() {
                   <Gauge />
                 </Button>
               </div>
-              <LabeledInput label="Record Hotkey" value={settings.recordHotkey} onChange={(recordHotkey) => setSettings((value) => ({ ...value, recordHotkey }))} />
+              <LabeledInput label={isWindows ? 'Area Hotkey' : 'Record Hotkey'} value={settings.recordHotkey} onChange={(recordHotkey) => setSettings((value) => ({ ...value, recordHotkey }))} />
               <LabeledInput label="Reset Hotkey" value={settings.resetHotkey} onChange={(resetHotkey) => setSettings((value) => ({ ...value, resetHotkey }))} />
+              {isWindows && <>
+                <LabeledInput label="Window Picker Hotkey" value={settings.pickerHotkey} onChange={(pickerHotkey) => setSettings((value) => ({ ...value, pickerHotkey }))} />
+                <LabeledInput label="Alternate Picker Hotkey" value={settings.alternatePickerHotkey} onChange={(alternatePickerHotkey) => setSettings((value) => ({ ...value, alternatePickerHotkey }))} />
+              </>}
               <LabeledInput label="GitHub Update URL" value={settings.githubRepositoryUrl} onChange={(githubRepositoryUrl) => setSettings((value) => ({ ...value, githubRepositoryUrl }))} />
               <label className="check-row">
                 <input
@@ -3326,6 +3462,7 @@ function MainApp() {
               </label>
             </div>
             <div className="modal-actions">
+              {(settingsError || hotkeys.errors.length > 0) && <span className="shortcut-error mr-auto" role="alert">{settingsError || hotkeys.errors.join('. ')}</span>}
               <Button variant="subtle" disabled={isCheckingUpdate} onClick={checkForUpdates}>
                 <Upload />
                 Update

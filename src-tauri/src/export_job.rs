@@ -2,7 +2,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::Path,
-    process::{Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -22,10 +22,13 @@ struct ActiveJob {
     control: Arc<ExportControl>,
 }
 
+pub type ExportControl = ProcessControl;
+
 #[derive(Default)]
-pub struct ExportControl {
+pub struct ProcessControl {
     cancelled: AtomicBool,
     publication: Mutex<()>,
+    cancel_message: Option<&'static str>,
 }
 
 pub struct ExportJob {
@@ -90,7 +93,14 @@ impl Drop for ExportJob {
     }
 }
 
-impl ExportControl {
+impl ProcessControl {
+    pub fn for_preview() -> Self {
+        Self {
+            cancel_message: Some("Preview superseded"),
+            ..Self::default()
+        }
+    }
+
     pub fn cancel(&self) {
         let _publication = self
             .publication
@@ -107,10 +117,27 @@ impl ExportControl {
 
     pub fn check(&self) -> Result<(), String> {
         if self.cancelled.load(Ordering::SeqCst) {
-            Err(CANCELLED.into())
+            Err(self.cancel_message.unwrap_or(CANCELLED).into())
         } else {
             Ok(())
         }
+    }
+
+    // Streaming readers (waveforms) also use this while draining stdout.
+    pub fn wait(&self, child: &mut Child, label: &str) -> Result<ExitStatus, String> {
+        let error = loop {
+            if let Err(error) = self.check() {
+                break error;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => thread::sleep(Duration::from_millis(25)),
+                Err(error) => break format!("{label}: {error}"),
+            }
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(error)
     }
 
     // Drain both pipes while polling so FFmpeg cannot block on a full stderr pipe.
@@ -133,22 +160,7 @@ impl ExportControl {
                 let mut bytes = Vec::new();
                 stderr.read_to_end(&mut bytes).map(|_| bytes)
             });
-            let status = loop {
-                if let Err(error) = self.check() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(error);
-                }
-                match child.try_wait() {
-                    Ok(Some(status)) => break Ok(status),
-                    Ok(None) => thread::sleep(Duration::from_millis(25)),
-                    Err(error) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break Err(format!("{label}: {error}"));
-                    }
-                }
-            };
+            let status = self.wait(&mut child, label);
             let stdout = out
                 .join()
                 .map_err(|_| "Could not read process stdout".to_string())?;

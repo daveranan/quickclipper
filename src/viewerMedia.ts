@@ -264,6 +264,12 @@ export function timelineDurationForEdited(
   return Math.max(1, Math.max(timelineOffset + keptSeconds, audioTimelineOffset + audioKeptSeconds) + 30)
 }
 
+// HAVE_METADATA is enough to schedule a seek. During decoding the browser
+// temporarily drops below HAVE_CURRENT_DATA, even on a fully loaded clip.
+export function canSeekVideo(media: { readyState: number, videoWidth: number, error: unknown } | null) {
+  return Boolean(media && !media.error && media.readyState >= 1 && media.videoWidth > 0)
+}
+
 export type VideoSeekPlan =
   | { action: 'queue'; target: number }
   | { action: 'already-at-target' }
