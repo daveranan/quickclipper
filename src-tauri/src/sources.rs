@@ -97,12 +97,58 @@ fn windows() -> Vec<Source> {
         .collect()
 }
 
+/// Hit-test in front-to-back order. WindowFromPoint would return our own
+/// input surface. DWM's frame includes the title bar but excludes resize padding.
+pub fn window_at(at: POINT) -> Option<RECT> {
+    struct Hit {
+        at: POINT,
+        rect: Option<RECT>,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, arg: LPARAM) -> BOOL {
+        let hit = &mut *(arg as *mut Hit);
+        let mut rect = RECT::default();
+        if hwnd == GetShellWindow()
+            || GetWindowRect(hwnd, &mut rect) == 0
+            || PtInRect(&rect, hit.at) == 0
+            || !shareable(hwnd, GetCurrentProcessId())
+        {
+            return 1;
+        }
+        let mut frame = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&mut frame as *mut RECT).cast(),
+            size_of::<RECT>() as u32,
+        ) == 0
+        {
+            rect = frame;
+        }
+        if PtInRect(&rect, hit.at) == 0 {
+            return 1;
+        }
+        hit.rect = Some(rect);
+        0
+    }
+    let mut hit = Hit { at, rect: None };
+    unsafe {
+        EnumWindows(Some(each), (&mut hit as *mut Hit) as LPARAM);
+    }
+    hit.rect
+}
+
 /// A top-level window someone would choose to share: shown, not minimised,
 /// not a tool window or hidden by the shell, with a title and some size,
 /// and not this app's own.
 fn shareable(hwnd: HWND, me: u32) -> bool {
     unsafe {
-        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || GetWindowTextLengthW(hwnd) == 0 {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == me
+            || IsWindowVisible(hwnd) == 0
+            || IsIconic(hwnd) != 0
+            || GetWindowTextLengthW(hwnd) == 0
+        {
             return false;
         }
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -123,9 +169,7 @@ fn shareable(hwnd: HWND, me: u32) -> bool {
         if hidden {
             return false;
         }
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        pid != me
+        true
     }
 }
 

@@ -14,7 +14,8 @@ Tap **C** to mark the start of a cut and tap it again to finish. **X** also work
 
 ## Recording on Windows
 
-- **Win+Shift+R** starts area selection directly. Drag on one display and release to start recording. Escape or right-click cancels.
+- **Win+Shift+R** starts area selection directly. Drag on one display and release to start recording. Press **Space** before or during a drag to snap to the visible bounds of the window under the pointer. Press **Space** again for freehand selection. Escape or right-click cancels. A tiny click lets you try again. The amber border turns red when the first frame is written.
+- Snapping records a fixed area on the monitor under the pointer. Use **Applications** in the source picker to record a window even if it moves or gets covered.
 - **Ctrl+Shift+3** or **Win+Shift+3** opens a standalone picker over the dimmed desktop. Choose an application, an entire screen, or an area. The **Choose Source** button and tray **Record / Stop** open the same picker.
 - Press either picker shortcut or **Win+Shift+R** during recording to stop and open the take in the editor. Change **Area Hotkey**, **Window Picker Hotkey**, or **Alternate Picker Hotkey** in Settings. The tray icon turns red during recording. **Reset Recording** discards the current take and restarts with the same source.
 
@@ -25,6 +26,8 @@ Tap **C** to mark the start of a cut and tap it again to finish. **X** also work
 Recording hotkeys stay registered while the editor is hidden. Use **Save Settings** to apply changes. A blank field disables that binding. If Windows already reserves Win+Shift+3, Win+Shift+4, or Win+Shift+R, QuickClipper uses a Windows keyboard hook for those configured combinations while running. Change or clear a binding to restore its usual Windows action. Other conflicts are shown in Settings.
 
 The Windows recorder tries H.264 NVENC at constant QP 17 directly from D3D11 textures. If NVENC fails at startup it retries with x264. GDI uses x264. Use 30 fps for lighter capture or 60 fps for motion. New recordings use half-second keyframe intervals for faster timeline scrubbing. The video and system audio are combined into MP4 without re-encoding the video. To make a smaller copy, enable **Size Cap**, set **Max MB** and export. Changing the container alone does little to reduce file size.
+
+For faster NVIDIA exports, choose **Settings → Encoder → H.264 NVENC Balanced**. It uses preset P3 and keeps the first result under the size cap, so a mostly static video may use less space than requested. With Size Cap on and Audio off, unedited H.264 MP4 clips that already match the requested frame rate, dimensions, size and bitrate limits can skip re-encoding entirely. **H.264 NVENC Quality** uses P5 and may re-encode to use more of the available space. This setting only affects exports.
 
 ## Interrupted recordings
 

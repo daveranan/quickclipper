@@ -37,10 +37,10 @@ struct AppState {
     region_selection: Mutex<Option<(u64, mpsc::Sender<Option<RecordingRegion>>)>>,
 }
 
-// Windows draws the overlay from a PowerShell process; macOS uses a
-// transparent webview window owned by this process.
-#[cfg(not(target_os = "macos"))]
-type RecordingOverlay = Child;
+#[cfg(windows)]
+type RecordingOverlay = area_picker::Indicator;
+#[cfg(not(any(windows, target_os = "macos")))]
+type RecordingOverlay = ();
 #[cfg(target_os = "macos")]
 type RecordingOverlay = tauri::WebviewWindow;
 
@@ -402,6 +402,8 @@ pub struct VideoInfo {
     duration_seconds: f64,
     frame_rate: Option<f64>,
     browser_safe: bool,
+    #[serde(skip)]
+    nominal_frame_rate: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1551,8 +1553,10 @@ fn export_to_path(
     let source_width = source_info.width;
     let source_height = source_info.height;
     let source_duration = source_info.duration_seconds;
-    let source_has_audio = source_has_audio_with_control(&request.settings, source_path, control)?;
     let export_crop = clamp_export_crop(&request.crop, source_width, source_height);
+    // Uncapped file copies must still detect and discard muted audio tracks.
+    let source_has_audio = (request.settings.include_audio || !request.settings.size_cap_enabled)
+        && source_has_audio_with_control(&request.settings, source_path, control)?;
 
     let audio_kept = if request.settings.include_audio {
         kept_segments(request.audio_start, request.audio_end, &request.audio_cuts)
@@ -1562,7 +1566,11 @@ fn export_to_path(
     let has_audio_output = source_has_audio && !audio_kept.is_empty();
     let audio_kbps = determine_audio_kbps(&request.settings, duration, has_audio_output);
 
-    let bytes = if request.settings.size_cap_enabled {
+    let bytes = if let Some(bytes) = try_muted_remux(
+        request, encoder_key, &source_info, &export_crop, output_path, control,
+    )? {
+        bytes
+    } else if request.settings.size_cap_enabled {
         export_size_capped(
             request,
             encoder_key,
@@ -1763,6 +1771,12 @@ fn atempo_factors(speed: f64) -> Vec<f64> {
     factors
 }
 
+fn accept_capped_export(encoder_key: &str, bytes: u64, target_bytes: u64) -> bool {
+    // Balanced prioritizes finishing after one pass over filling unused space.
+    bytes <= target_bytes
+        && (encoder_key == "h264-nvenc-balanced" || bytes >= (target_bytes as f64 * 0.94).round() as u64)
+}
+
 fn export_size_capped(
     request: &ExportRequest,
     encoder_key: &str,
@@ -1776,7 +1790,6 @@ fn export_size_capped(
     control: &ExportControl,
 ) -> Result<u64, String> {
     let target_bytes = target_size_bytes(request.settings.max_megabytes);
-    let minimum_target_bytes = (target_bytes as f64 * 0.94).round() as u64;
     let max_quality_kbps = request.settings.quality_target_kbps.clamp(500, 50_000);
     let mut low = 250_u32;
     let mut high = max_quality_kbps.max(low);
@@ -1813,7 +1826,7 @@ fn export_size_capped(
                     if best_under.as_ref().map_or(true, |best| bytes > best.bytes) {
                         best_under = Some(result);
                     }
-                    if bytes >= minimum_target_bytes {
+                    if accept_capped_export(encoder_key, bytes, target_bytes) {
                         break;
                     }
                     low = next_kbps.saturating_add(1).min(high);
@@ -2029,6 +2042,51 @@ fn build_export_args(
     args
 }
 
+// Only reuse the complete video stream. Even a short trim needs frame-accurate encoding.
+fn try_muted_remux(
+    request: &ExportRequest,
+    encoder_key: &str,
+    source: &VideoInfo,
+    crop: &Crop,
+    output_path: &str,
+    control: &ExportControl,
+) -> Result<Option<u64>, String> {
+    let settings = &request.settings;
+    let fps = Some(settings.frame_rate.clamp(5, 60) as f64);
+    if encoder_key != "h264-nvenc-balanced"
+        || !settings.size_cap_enabled
+        || settings.include_audio
+        || !source.browser_safe
+        || source.frame_rate != fps
+        || source.nominal_frame_rate != fps
+        || request.start != 0.0
+        || (request.end - source.duration_seconds).abs() > 0.0005
+        || !can_copy_source_export(request, crop, source.width, source.height, source.duration_seconds, false)
+    {
+        return Ok(None);
+    }
+    let cap = target_size_bytes(settings.max_megabytes);
+    let max_bits = settings.quality_target_kbps.clamp(500, 50_000) as f64 * 1000.0 * source.duration_seconds;
+    let input_bytes = fs::metadata(&request.input_path).map_err(|e| e.to_string())?.len();
+    if input_bytes > cap || input_bytes as f64 * 8.0 > max_bits {
+        return Ok(None);
+    }
+    // Map only the first video stream. A whole-file copy could leak muted audio.
+    let args = [
+        "-v", "error", "-y", "-i", &request.input_path, "-map", "0:v:0",
+        "-map_chapters", "-1", "-an", "-c:v", "copy", "-movflags", "+faststart", output_path,
+    ];
+    if control.run(&settings.ffmpeg_path, &args, "Video remux failed").is_ok() {
+        let bytes = fs::metadata(output_path).map_err(|e| e.to_string())?.len();
+        if bytes > 0 && bytes <= cap {
+            return Ok(Some(bytes));
+        }
+    }
+    control.check()?;
+    // Container overhead can push a remux over the limit. Fall back to encoding.
+    Ok(None)
+}
+
 fn can_copy_source_export(
     request: &ExportRequest,
     crop: &Crop,
@@ -2160,10 +2218,25 @@ fn start_recording(
 }
 
 fn spawn_recording(request: RecordingRequest, app: &tauri::AppHandle) -> Result<ActiveRecording, String> {
-    let mut active = start_capture(&request)?;
+    let area = request.hwnd == 0 && !request.full_screen;
     let width = make_even(request.width).max(2);
     let height = make_even(request.height).max(2);
-    if request.hwnd == 0 && !request.full_screen {
+    #[cfg(windows)]
+    let indicator = if area {
+        area_picker::Indicator::start(request.x, request.y, width, height)
+    } else {
+        None
+    };
+    let mut active = start_capture(&request)?;
+    #[cfg(windows)]
+    if let Some(indicator) = indicator {
+        let seen = active.log.as_ref().map(|log| log.saw_frame.clone())
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
+        indicator.watch(seen);
+        active.overlay_child = Some(indicator);
+    }
+    #[cfg(target_os = "macos")]
+    if area {
         active.overlay_child =
             start_recording_overlay(app, std::process::id(), request.x, request.y, width, height).ok();
     }
@@ -2925,6 +2998,7 @@ fn probe_video_file_with_control(
         height,
         duration_seconds,
         frame_rate: avg_frame_rate.or(r_frame_rate),
+        nominal_frame_rate: r_frame_rate,
         browser_safe,
     }))
 }
@@ -4190,156 +4264,8 @@ fn finalize_wave_header(file: &mut fs::File, data_bytes: u32) -> Result<(), Stri
 }
 
 #[cfg(not(target_os = "macos"))]
-fn start_recording_overlay(
-    _app: &tauri::AppHandle,
-    parent_pid: u32,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-) -> Result<RecordingOverlay, String> {
-    let script = r#"
-$ParentPid = __PARENT_PID__
-$X = __X__
-$Y = __Y__
-$W = __W__
-$H = __H__
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class NativeWindowStyles {
-  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
-  [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
-  [DllImport("user32.dll", SetLastError=true)] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, UInt32 uFlags);
-  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-  [DllImport("user32.dll", SetLastError=true)] public static extern bool SetWindowDisplayAffinity(IntPtr hWnd, UInt32 dwAffinity);
-  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
-  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-}
-'@
-try { [NativeWindowStyles]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null } catch { try { [NativeWindowStyles]::SetProcessDPIAware() | Out-Null } catch {} }
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-[System.Windows.Forms.Application]::EnableVisualStyles()
-$script:parentProcess = $null
-try {
-  $script:parentProcess = [System.Diagnostics.Process]::GetProcessById($ParentPid)
-  $null = $script:parentProcess.Handle
-} catch {
-  exit 0
-}
-$transparent = [System.Drawing.Color]::FromArgb(255, 255, 0, 255)
-$record = [System.Drawing.Color]::FromArgb(229, 72, 77)
-$window = New-Object System.Windows.Forms.Form
-$window.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
-$window.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
-$window.Bounds = New-Object System.Drawing.Rectangle -ArgumentList ($X - 3), ($Y - 36), ($W + 6), ($H + 42)
-$window.TopMost = $true
-$window.ShowInTaskbar = $false
-$window.BackColor = $transparent
-$window.TransparencyKey = $transparent
-$timerText = New-Object System.Windows.Forms.Label
-$timerText.Text = '00:00'
-$timerText.AutoSize = $true
-$timerText.Padding = New-Object System.Windows.Forms.Padding -ArgumentList 8, 4, 8, 4
-$timerText.BackColor = [System.Drawing.Color]::FromArgb(204, 17, 17, 17)
-$timerText.ForeColor = [System.Drawing.Color]::White
-$timerText.Font = New-Object System.Drawing.Font -ArgumentList $timerText.Font, ([System.Drawing.FontStyle]::Bold)
-$timerText.Location = New-Object System.Drawing.Point -ArgumentList 0, 0
-$window.Controls.Add($timerText)
-foreach ($panel in @(
-  @{ X = 0; Y = 33; W = $W + 6; H = 3 },
-  @{ X = 0; Y = 33; W = 3; H = $H + 6 },
-  @{ X = $W + 3; Y = 33; W = 3; H = $H + 6 },
-  @{ X = 0; Y = $H + 36; W = $W + 6; H = 3 }
-)) {
-  $edge = New-Object System.Windows.Forms.Panel
-  $edge.BackColor = $record
-  $edge.Bounds = New-Object System.Drawing.Rectangle -ArgumentList $panel.X, $panel.Y, $panel.W, $panel.H
-  $window.Controls.Add($edge)
-}
-$script:HWND_TOPMOST = [IntPtr](-1)
-$script:SWP_NOSIZE = 0x0001
-$script:SWP_NOMOVE = 0x0002
-$script:SWP_NOACTIVATE = 0x0010
-$script:SWP_FRAMECHANGED = 0x0020
-$script:SWP_SHOWWINDOW = 0x0040
-$script:SWP_NOOWNERZORDER = 0x0200
-$script:SW_SHOWNOACTIVATE = 4
-$script:WDA_EXCLUDEFROMCAPTURE = [uint32]0x11
-$script:overlayEnabled = $true
-function Test-ParentAlive {
-  if ($null -eq $script:parentProcess) { return $false }
-  try { return -not $script:parentProcess.HasExited } catch { return $false }
-}
-function Set-OverlayTopMost {
-  if ($script:overlayEnabled -and $window -and -not $window.IsDisposed -and $window.IsHandleCreated) {
-    [NativeWindowStyles]::ShowWindow($window.Handle, $script:SW_SHOWNOACTIVATE) | Out-Null
-    $flags = [uint32]($script:SWP_NOSIZE -bor $script:SWP_NOMOVE -bor $script:SWP_NOACTIVATE -bor $script:SWP_SHOWWINDOW -bor $script:SWP_NOOWNERZORDER)
-    [NativeWindowStyles]::SetWindowPos($window.Handle, $script:HWND_TOPMOST, 0, 0, 0, 0, $flags) | Out-Null
-  }
-}
-$started = [DateTime]::Now
-$timer = New-Object System.Windows.Forms.Timer
-$timer.Interval = 100
-$timer.Add_Tick({
-  if (-not (Test-ParentAlive)) {
-    $window.Close()
-    return
-  }
-  $elapsed = [DateTime]::Now - $started
-  if ($elapsed.TotalHours -ge 1) { $timerText.Text = $elapsed.ToString('hh\:mm\:ss') } else { $timerText.Text = $elapsed.ToString('mm\:ss') }
-  Set-OverlayTopMost
-})
-$window.Add_Shown({
-  $hwnd = $window.Handle
-  $style = [NativeWindowStyles]::GetWindowLong($hwnd, -20)
-  # WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE.
-  # This keeps the overlay click-through, out of Alt-Tab, and unable to lose
-  # focus on behalf of the application beneath it.
-  [NativeWindowStyles]::SetWindowLong($hwnd, -20, $style -bor 0x20 -bor 0x80 -bor 0x80000 -bor 0x08000000) | Out-Null
-  # The overlay is positioned over the capture region, so a desktop capture
-  # would otherwise record its timer and border. Hide it if this Windows
-  # version cannot exclude the window from screen capture.
-  if (-not [NativeWindowStyles]::SetWindowDisplayAffinity($hwnd, $script:WDA_EXCLUDEFROMCAPTURE)) {
-    $script:overlayEnabled = $false
-    $window.Close()
-    return
-  }
-  $frameFlags = [uint32]($script:SWP_NOSIZE -bor $script:SWP_NOMOVE -bor $script:SWP_NOACTIVATE -bor $script:SWP_FRAMECHANGED -bor $script:SWP_SHOWWINDOW -bor $script:SWP_NOOWNERZORDER)
-  [NativeWindowStyles]::SetWindowPos($hwnd, $script:HWND_TOPMOST, 0, 0, 0, 0, $frameFlags) | Out-Null
-  Set-OverlayTopMost
-  $timer.Start()
-})
-$window.Add_Deactivate({ Set-OverlayTopMost })
-$window.Add_VisibleChanged({ if ($window.Visible) { Set-OverlayTopMost } })
-$window.Add_Closed({ $timer.Stop(); if ($script:parentProcess) { $script:parentProcess.Dispose() } })
-[void]$window.ShowDialog()
-"#
-    .replace("__PARENT_PID__", &parent_pid.to_string())
-    .replace("__X__", &x.to_string())
-    .replace("__Y__", &y.to_string())
-    .replace("__W__", &width.to_string())
-    .replace("__H__", &height.to_string());
-    hidden_command("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-STA",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &script,
-        ])
-        .spawn()
-        .map_err(|error| format!("Recording overlay failed: {}", error))
-}
-
-#[cfg(not(target_os = "macos"))]
 fn stop_recording_overlay(child: &mut Option<RecordingOverlay>) {
-    if let Some(mut overlay) = child.take() {
-        let _ = overlay.kill();
-        let _ = overlay.wait();
-    }
+    drop(child.take());
 }
 
 #[cfg(target_os = "macos")]
@@ -4785,6 +4711,7 @@ fn encoder_args(key: &str) -> Vec<String> {
         "x265-medium" => vec!["-c:v", "libx265", "-preset", "medium"],
         "x265-slow" => vec!["-c:v", "libx265", "-preset", "slow"],
         "h264-nvenc-fast" => vec!["-c:v", "h264_nvenc", "-preset", "p1"],
+        "h264-nvenc-balanced" => vec!["-c:v", "h264_nvenc", "-preset", "p3"],
         "h264-nvenc" => vec!["-c:v", "h264_nvenc", "-preset", "p5"],
         "h264-nvenc-max" => vec!["-c:v", "h264_nvenc", "-preset", "p7"],
         "hevc-nvenc-fast" => vec!["-c:v", "hevc_nvenc", "-preset", "p1"],
@@ -4829,6 +4756,7 @@ fn encoder_presets() -> Vec<(&'static str, &'static str)> {
     } else {
         presets.extend([
             ("h264-nvenc-fast", "H.264 NVENC Fast"),
+            ("h264-nvenc-balanced", "H.264 NVENC Balanced"),
             ("h264-nvenc", "H.264 NVENC Quality"),
             ("h264-nvenc-max", "H.264 NVENC Max"),
             ("hevc-nvenc-fast", "H.265 NVENC Fast"),

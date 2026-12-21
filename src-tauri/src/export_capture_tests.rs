@@ -575,3 +575,58 @@ fn prune_preview_cache_dir_clears_old_sessions() {
     prune_preview_cache_dir(folder.path());
     assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn balanced_nvenc_preserves_quality_mode_and_skips_underfill_retries() {
+    let balanced = "h264-nvenc-balanced";
+    assert_eq!(encoder_args(balanced), ["-c:v", "h264_nvenc", "-preset", "p3"]);
+    assert_eq!(encoder_args("h264-nvenc")[3], "p5");
+    assert!(accept_capped_export(balanced, 80, 100));
+    assert!(!accept_capped_export(balanced, 101, 100));
+    assert!(!accept_capped_export("h264-nvenc", 80, 100));
+    assert!(accept_capped_export("h264-nvenc", 94, 100));
+}
+
+#[test]
+fn balanced_remux_strips_audio_and_refuses_edits() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let source = fixture(folder.path());
+    let output = folder.path().join("silent.mp4");
+    let mut req = request(&source, &output);
+    req.settings.size_cap_enabled = true;
+    req.settings.frame_rate = 30;
+    req.settings.include_audio = false;
+    let control = ExportControl::default();
+    let info = probe_video_file_with_control(&req.settings, &source, &source, &control)
+        .unwrap().unwrap();
+    req.end = info.duration_seconds;
+    assert!(source_has_audio_with_control(&req.settings, &source, &control).unwrap());
+    let remux = |r: &ExportRequest| try_muted_remux(
+        r, "h264-nvenc-balanced", &info, &r.crop, &output.to_string_lossy(), &control,
+    ).unwrap();
+    assert!(remux(&req).is_some());
+    assert!(!source_has_audio_with_control(&req.settings, &output, &control).unwrap());
+    let video_hash = |path: &Path| {
+        let result = hidden_command("ffmpeg")
+            .args(["-v", "error", "-i"]).arg(path)
+            .args(["-map", "0:v:0", "-c", "copy", "-f", "hash", "-"])
+            .output().unwrap();
+        assert!(result.status.success());
+        result.stdout
+    };
+    assert_eq!(video_hash(&source), video_hash(&output));
+    req.settings.include_audio = true;
+    assert!(remux(&req).is_none());
+    req.settings.include_audio = false;
+    req.settings.frame_rate = 60;
+    assert!(remux(&req).is_none());
+    req.settings.frame_rate = 30;
+    req.output_width = 1280;
+    assert!(remux(&req).is_none());
+    req.output_width = 1920;
+    req.end -= 0.01;
+    assert!(remux(&req).is_none());
+}

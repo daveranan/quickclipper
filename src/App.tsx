@@ -145,6 +145,7 @@ const encoders = [
       ] as const)
     : ([
         ['h264-nvenc-fast', 'H.264 NVENC Fast'],
+        ['h264-nvenc-balanced', 'H.264 NVENC Balanced'],
         ['h264-nvenc', 'H.264 NVENC Quality'],
         ['h264-nvenc-max', 'H.264 NVENC Max'],
         ['hevc-nvenc-fast', 'H.265 NVENC Fast'],
@@ -3404,6 +3405,9 @@ function MainApp() {
                     </option>
                   ))}
                 </Select>
+                {settings.exportEncoderKey === 'h264-nvenc-balanced' && (
+                  <p className="text-xs text-muted-foreground">Faster exports. With Size Cap on, the first file that fits is kept.</p>
+                )}
               </div>
               <div className="space-y-1">
                 <Label>Audio Quality</Label>
