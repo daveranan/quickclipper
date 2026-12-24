@@ -318,7 +318,14 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             UnregisterHotKey(hwnd, 2);
             return 0;
         }
-        WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
+        WM_SETFOCUS => {
+            // Some games leave a cursor constraint behind when deactivated.
+            // Release it only while we own the foreground.
+            if GetForegroundWindow() == hwnd {
+                ClipCursor(null());
+            }
+            return 0;
+        }
         WM_TIMER => {
             draw_pending(state);
             return 0;
@@ -416,7 +423,7 @@ pub fn select() -> Option<RecordingRegion> {
         register_class(name, Some(picker_proc), GetStockObject(BLACK_BRUSH)).ok()?;
         let state = Cell::new(Picker::default());
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             name,
             w!("Select recording area"),
             WS_POPUP,
@@ -444,18 +451,14 @@ pub fn select() -> Option<RecordingRegion> {
             DestroyWindow(hwnd);
             return None;
         }
-        // Keep the application underneath active. Escape belongs to this
-        // window only while selecting, so it can't also close a menu below.
+        // Games can recenter the pointer every frame while active. Take focus
+        // for selection only. Keep the hotkeys if Windows denies activation.
         SetTimer(hwnd, 1, 10, None);
-        let escape = RegisterHotKey(hwnd, 1, MOD_NOREPEAT, VK_ESCAPE as u32);
-        let space = RegisterHotKey(hwnd, 2, MOD_NOREPEAT, VK_SPACE as u32);
-        if escape == 0 || space == 0 {
-            ShowWindow(hwnd, SW_SHOW);
-            SetForegroundWindow(hwnd);
-            SetFocus(hwnd);
-        } else {
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
+        RegisterHotKey(hwnd, 1, MOD_NOREPEAT, VK_ESCAPE as u32);
+        RegisterHotKey(hwnd, 2, MOD_NOREPEAT, VK_SPACE as u32);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
         let mut msg = MSG::default();
         while IsWindow(hwnd) != 0 && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -607,6 +610,11 @@ mod tests {
                         let mut pid = 0;
                         GetWindowThreadProcessId(win, &mut pid);
                         if pid == std::process::id() && IsWindowVisible(win) != 0 {
+                            // Visibility can precede activation during ShowWindow.
+                            if GetForegroundWindow() != win && Instant::now() < deadline {
+                                break;
+                            }
+                            let foreground = GetForegroundWindow();
                             let mut alpha = 0;
                             let read = GetLayeredWindowAttributes(win, null_mut(), &mut alpha, null_mut());
                             if msg == WM_LBUTTONUP {
@@ -622,6 +630,7 @@ mod tests {
                                 PostMessageW(win, WM_CANCELMODE, 0, 0);
                             }
                             PostMessageW(win, msg, key, (220 << 16) | 360);
+                            assert_eq!(foreground, win, "picker must take focus before dragging");
                             assert_ne!(read, 0);
                             assert_eq!(alpha, 64);
                             return rx.recv_timeout(Duration::from_secs(5)).unwrap();
