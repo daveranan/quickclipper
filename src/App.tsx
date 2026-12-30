@@ -1045,6 +1045,7 @@ function MainApp() {
       setAutoFit720(false)
       setTimelineZoom(1)
       setTimelineStart(0)
+      setSettings((value) => ({ ...value, audioGainDb: 0 }))
       editHistoryRef.current = { past: [], future: [], activeLabel: null }
       refreshHistoryState()
       setIsGeneratingWaveform(true)
@@ -2737,7 +2738,7 @@ function MainApp() {
           {settings.includeAudio && (
             <select
               className="top-select has-tooltip"
-              data-tooltip="Audio Quality: Best uses 24-bit PCM for WAV and 320 kbps AAC for MP4; Optimized uses 16-bit PCM or 320 kbps AAC; Standard uses 16-bit 44.1 kHz PCM or 160 kbps AAC."
+              data-tooltip="Audio Quality: Best uses 24-bit PCM for WAV and 320 kbps AAC for MP4; Optimized uses 16-bit PCM or 320 kbps AAC; Standard uses 16-bit 44.1 kHz PCM or 160 kbps AAC. Unedited AAC that fits the setting is copied without re-encoding."
               title="Audio quality preset"
               value={settings.audioQuality ?? (settings.bestAudio ? 'best' : 'standard')}
               onChange={(event) => setSettings((value) => ({

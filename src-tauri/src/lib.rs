@@ -612,14 +612,24 @@ fn parse_settings(json: &str) -> serde_json::Result<AppSettings> {
             None => {}
         }
     }
+    // Gain belongs to one video. Drop values older versions left in the file.
+    saved.remove("audioGainDb");
     serde_json::from_value(saved.into())
+}
+
+fn settings_json(settings: &AppSettings) -> serde_json::Result<String> {
+    let mut saved = serde_json::to_value(settings)?;
+    if let Some(saved) = saved.as_object_mut() {
+        saved.remove("audioGainDb");
+    }
+    serde_json::to_string_pretty(&saved)
 }
 
 #[tauri::command]
 fn save_settings(app: tauri::AppHandle, settings: AppSettings) -> Result<hotkeys::Status, String> {
     let path = settings_path()?;
     ensure_parent(&path)?;
-    let json = serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())?;
+    let json = settings_json(&settings).map_err(|error| error.to_string())?;
     hotkeys::configure(&app, &settings, Some(|| fs::write(path, json).map_err(|error| error.to_string())))
 }
 
@@ -1566,6 +1576,10 @@ fn export_to_path(
     let has_audio_output = source_has_audio && !audio_kept.is_empty();
     let audio_kbps = determine_audio_kbps(&request.settings, duration, has_audio_output);
 
+    let copy_audio = has_audio_output
+        && audio_is_untouched(request)
+        && source_audio_fits(request, source_path, audio_kbps, control)?;
+
     let bytes = if let Some(bytes) = try_muted_remux(
         request, encoder_key, &source_info, &export_crop, output_path, control,
     )? {
@@ -1581,6 +1595,7 @@ fn export_to_path(
             source_has_audio,
             duration,
             audio_kbps,
+            copy_audio,
             control,
         )?
     } else if can_copy_source_export(
@@ -1603,6 +1618,7 @@ fn export_to_path(
             source_has_audio,
             None,
             audio_kbps,
+            copy_audio,
             control,
         )?
     };
@@ -1668,11 +1684,8 @@ fn build_audio_only_export_args(
             "-map".to_string(),
             "0:a:0".to_string(),
         ]);
-        if request.settings.audio_gain_db.abs() > 0.01 {
-            args.extend([
-                "-af".to_string(),
-                format!("volume={:.6}", db_to_linear(request.settings.audio_gain_db)),
-            ]);
+        if let Some(filter) = gain_filter(request.settings.audio_gain_db) {
+            args.extend(["-af".to_string(), filter]);
         }
     } else {
         let seek_offset = seek_seconds(audio_kept.first().map(|(start, _)| *start).unwrap_or(0.0));
@@ -1744,10 +1757,25 @@ fn audio_piece_filter(piece: &SpeedPiece, gain_db: f64, seek_offset: f64) -> Str
     }
     if piece.mute_audio && (piece.speed - 1.0).abs() > 1e-6 {
         filter.push_str(",volume=0");
-    } else if gain_db.abs() > 0.01 {
-        filter.push_str(&format!(",volume={:.6}", db_to_linear(gain_db)));
+    } else if let Some(gain) = gain_filter(gain_db) {
+        filter.push(',');
+        filter.push_str(&gain);
     }
     filter
+}
+
+/// Boosts are limited to -1 dBFS. FFmpeg's AAC encoder turns down each frame that
+/// peaks above 0.95, so an unlimited boost makes the volume pump.
+fn gain_filter(gain_db: f64) -> Option<String> {
+    if gain_db.abs() <= 0.01 {
+        return None;
+    }
+    let volume = format!("volume={:.6}", db_to_linear(gain_db));
+    Some(if gain_db > 0.0 {
+        format!("{volume},alimiter=limit=0.891:level=0:latency=1")
+    } else {
+        volume
+    })
 }
 
 /// atempo only accepts 0.5..=2 on older ffmpeg builds, so larger changes are chained.
@@ -1787,6 +1815,7 @@ fn export_size_capped(
     source_has_audio: bool,
     duration: f64,
     audio_kbps: u32,
+    copy_audio: bool,
     control: &ExportControl,
 ) -> Result<u64, String> {
     let target_bytes = target_size_bytes(request.settings.max_megabytes);
@@ -1814,6 +1843,7 @@ fn export_size_capped(
             source_has_audio,
             Some(next_kbps),
             audio_kbps,
+            copy_audio,
             control,
         ) {
             Ok(bytes) => {
@@ -1892,6 +1922,7 @@ fn export_once(
     source_has_audio: bool,
     video_kbps: Option<u32>,
     audio_kbps: u32,
+    copy_audio: bool,
     control: &ExportControl,
 ) -> Result<u64, String> {
     let args = build_export_args(
@@ -1904,6 +1935,7 @@ fn export_once(
         source_has_audio,
         video_kbps,
         audio_kbps,
+        copy_audio,
     );
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     if let Err(error) = control.run(&request.settings.ffmpeg_path, &arg_refs, "Export failed") {
@@ -1925,6 +1957,7 @@ fn build_export_args(
     source_has_audio: bool,
     video_kbps: Option<u32>,
     audio_kbps: u32,
+    copy_audio: bool,
 ) -> Vec<String> {
     let duration = kept_duration(request.start, request.end, &request.cuts);
     let video_kept = kept_segments(request.start, request.end, &request.cuts);
@@ -1960,15 +1993,18 @@ fn build_export_args(
                 "-map".to_string(),
                 "0:a?".to_string(),
                 "-c:a".to_string(),
-                "aac".to_string(),
-                "-b:a".to_string(),
-                format!("{}k", audio_kbps.max(64)),
             ]);
-            if request.settings.audio_gain_db.abs() > 0.01 {
+            if copy_audio {
+                args.push("copy".to_string());
+            } else {
                 args.extend([
-                    "-af".to_string(),
-                    format!("volume={:.6}", db_to_linear(request.settings.audio_gain_db)),
+                    "aac".to_string(),
+                    "-b:a".to_string(),
+                    format!("{}k", audio_kbps.max(64)),
                 ]);
+            }
+            if let Some(filter) = gain_filter(request.settings.audio_gain_db) {
+                args.extend(["-af".to_string(), filter]);
             }
         } else {
             args.push("-an".to_string());
@@ -2040,6 +2076,49 @@ fn build_export_args(
         output_path.to_string(),
     ]);
     args
+}
+
+/// Whether the export plays the source audio from its beginning with no edits.
+/// A later start needs encoding because AAC packets cannot be cut exactly.
+fn audio_is_untouched(request: &ExportRequest) -> bool {
+    request.settings.include_audio
+        && request.settings.audio_gain_db.abs() <= 0.01
+        && request.start <= 0.000_5
+        && request.cuts.is_empty()
+        && request.audio_cuts.is_empty()
+        && request.speed_ranges.is_empty()
+        && ranges_equal(
+            &[(request.start, request.end)],
+            &[(request.audio_start, request.audio_end)],
+        )
+}
+
+/// Whether every source audio track is AAC that the chosen quality allows as is.
+fn source_audio_fits(
+    request: &ExportRequest,
+    source_path: &Path,
+    audio_kbps: u32,
+    control: &ExportControl,
+) -> Result<bool, String> {
+    let settings = &request.settings;
+    let output = control.output(
+        hidden_command(&sibling_tool(&settings.ffmpeg_path, FFPROBE)).args([
+            "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name,bit_rate",
+            "-of", "json", &source_path.to_string_lossy(),
+        ]),
+        "Could not read audio",
+    )?;
+    let probe: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+    let Some(streams) = probe["streams"].as_array().filter(|streams| !streams.is_empty()) else {
+        return Ok(false);
+    };
+    let any_bitrate = !settings.size_cap_enabled && effective_audio_quality(settings) == "best";
+    Ok(output.status.success() && streams.iter().all(|stream| {
+        let bits = stream["bit_rate"].as_str().and_then(|rate| rate.parse::<f64>().ok());
+        // Encoders overshoot their nominal bitrate slightly.
+        stream["codec_name"] == "aac"
+            && (any_bitrate || bits.is_some_and(|bits| bits <= f64::from(audio_kbps) * 1050.0))
+    }))
 }
 
 // Only reuse the complete video stream. Even a short trim needs frame-accurate encoding.
@@ -5268,6 +5347,15 @@ mod tests {
         settings.max_megabytes = 10.0;
         settings.audio_quality = "optimized".to_string();
         assert_eq!(determine_audio_kbps(&settings, 10.0, true), 320);
+    }
+
+    #[test]
+    fn audio_gain_is_never_saved_or_loaded() {
+        assert_eq!(parse_settings(r#"{"audioGainDb":9.23}"#).unwrap().audio_gain_db, 0.0);
+        let settings = AppSettings { audio_gain_db: 9.23, frame_rate: 48, ..AppSettings::default() };
+        let json = settings_json(&settings).unwrap();
+        assert!(!json.contains("audioGainDb"), "{json}");
+        assert_eq!(parse_settings(&json).unwrap().frame_rate, 48);
     }
 
     #[test]

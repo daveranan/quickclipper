@@ -630,3 +630,66 @@ fn balanced_remux_strips_audio_and_refuses_edits() {
     req.end -= 0.01;
     assert!(remux(&req).is_none());
 }
+
+fn decoded_audio(path: &Path) -> Vec<f32> {
+    let output = hidden_command("ffmpeg")
+        .args(["-v", "error", "-i", &path.to_string_lossy(), "-map", "0:a:0", "-f", "f32le", "-"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    output.stdout.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+}
+
+#[test]
+fn untouched_aac_is_copied_and_edited_audio_is_encoded() {
+    if !ffmpeg_available() {
+        eprintln!("ffmpeg unavailable; skipping audio copy check");
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let source = fixture(folder.path());
+    let original = decoded_audio(&source);
+    let control = ExportControl::default();
+    let export = |name: &str, change: &dyn Fn(&mut ExportRequest)| {
+        let output = folder.path().join(name);
+        let mut req = request(&source, &output);
+        // Force a video encode so the whole-file copy does not apply.
+        req.output_width = 640;
+        req.output_height = 360;
+        change(&mut req);
+        export_with_encoder(&req, "x264-medium", &output.to_string_lossy(), &control).unwrap();
+        decoded_audio(&output)
+    };
+    assert!(export("copy.mp4", &|_| {}) == original);
+    assert!(export("capped.mp4", &|req| {
+        req.settings.size_cap_enabled = true;
+        req.settings.max_megabytes = 10.0;
+    }) == original);
+    assert!(export("gain.mp4", &|req| req.settings.audio_gain_db = -6.0) != original);
+    assert!(export("trim.mp4", &|req| {
+        req.start = 0.5;
+        req.audio_start = 0.5;
+    }).len() < original.len());
+}
+
+#[test]
+fn boosted_audio_stays_below_the_aac_ducking_threshold() {
+    if !ffmpeg_available() {
+        eprintln!("ffmpeg unavailable; skipping limiter check");
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let source = fixture(folder.path());
+    for cuts in [vec![], vec![CutRange { start: 0.9, end: 1.1 }]] {
+        let output = folder.path().join("boost.mp4");
+        let mut req = request(&source, &output);
+        req.output_width = 640;
+        req.output_height = 360;
+        req.settings.audio_gain_db = 24.0;
+        req.cuts = cuts.clone();
+        req.audio_cuts = cuts;
+        export_with_encoder(&req, "x264-medium", &output.to_string_lossy(), &ExportControl::default()).unwrap();
+        let peak = decoded_audio(&output).iter().fold(0.0_f32, |peak, v| peak.max(v.abs()));
+        assert!((0.85..0.95).contains(&peak), "peak {peak}");
+    }
+}
